@@ -10,11 +10,31 @@ All business logic lives inside headless crates so `crates/ide-ui` remains thin 
 | Crate | Purpose | Status |
 | --- | --- | --- |
 | `crates/event-bus` | Typed pub/sub event bus & command registry | Skeleton |
-| `crates/editor-core` | Rope/piece-table buffer, multi-cursor edits, Tree-sitter AST, diff engine | Skeleton |
-| `crates/index-core` | `blake3` Merkle-tree hashing, `tree-sitter` symbol chunking, lexical search | Skeleton |
+| `crates/editor-core` | Multi-cursor text buffer & Myers unified diff engine (`similar`) | **Working + Unit Tests** |
+| `crates/index-core` | `blake3` Merkle-tree file hashing, multi-language symbol extraction, `.gitignore`-aware lexical search | **Working + Unit Tests** |
 | `crates/llm-router` | Unified async streaming client (Ollama, `llama.cpp`, OpenAI, Anthropic, Gemini) | **Working + Unit Tests** |
-| `crates/agent-core` | ReAct/plan-execute loop, `git2` worktree isolation, **`skill_loader`** (`AI_ECOSYSTEM_PLAYBOOK.md`, `AGENTS.md`, `.agents/skills/*/SKILL.md`) | **`skill_loader` Working + Unit Tests** |
-| `crates/ide-ui` | Thin native GPU shell (`gpui-ce`, `gpui-component`, `portable-pty`) | Bootstrap Shell |
+| `crates/agent-core` | ReAct tool-calling loop, sandboxed workspace tools, **`skill_loader`** (`AI_ECOSYSTEM_PLAYBOOK.md`, `AGENTS.md`, `.agents/skills/*/SKILL.md`) | **Working + Unit Tests** |
+| `crates/ide-ui` | Portable `godeep` binary: embedded local **Portal IDE** (macOS & Windows) + ACP-style CLI, ready for Step 3 `gpui-ce` native shell | **Working + Unit Tests** |
+
+---
+
+## Using the Portable Portal IDE (macOS & Windows)
+
+GoDeep compiles to a **single portable binary** (`godeep` on macOS, `godeep.exe` on Windows) with the Portal IDE embedded directly inside the executable:
+
+```bash
+# Launch the local Portal IDE in your browser (http://127.0.0.1:7700)
+cargo run -p godeep-ide-ui -- portal --port 7700
+
+# Inspect workspace Merkle hash, files, symbols, and loaded skills
+cargo run -p godeep-ide-ui -- status
+
+# Run fast lexical search across your workspace
+cargo run -p godeep-ide-ui -- search "LlmRouter"
+
+# Run a headless ReAct agent turn (Ollama local or BYOK)
+cargo run -p godeep-ide-ui -- ask "Summarize the workspace crates" --provider ollama --model qwen2.5-coder:7b
+```
 
 ### Future-Proof Hook Crates
 | Crate | Purpose |

@@ -5,10 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util = { workspace = true }
 godeep-editor-core = { workspace = true }
+godeep-index-core = { workspace = true }
 godeep-llm-router = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true

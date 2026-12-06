@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GoDeep — Portable Rust AI IDE</title>
+  <style>
+    :root {
+      --bg: #0c0e12;
+      --surface: #131720;
+      --surface-2: #191f2b;
+      --border: #252d3d;
+      --fg: #e6ebf5;
+      --muted: #8b95a7;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --red: #f87171;
+      --mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font-family: var(--sans); font-size: 13px; overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-rows: 44px 1fr 26px;
+      height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; background: var(--surface); border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
+    .pill {
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+      background: var(--surface-2); border: 1px solid var(--border);
+      padding: 2px 8px; border-radius: 999px;
+    }
+    .search-bar {
+      display: flex; gap: 6px; flex: 1; max-width: 440px;
+    }
+    input, select, textarea, button {
+      font-family: inherit; font-size: 12.5px; color: var(--fg);
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 9px; outline: none; transition: border-color 140ms ease-out, background 140ms ease-out;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    button {
+      background: var(--surface-2); cursor: pointer; font-weight: 500;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent); color: #06131c; border-color: var(--accent); font-weight: 600;
+    }
+    button.primary:hover { filter: brightness(1.08); }
+    main {
+      display: grid;
+      grid-template-columns: 260px 1fr 380px;
+      min-height: 0;
+    }
+    .pane {
+      display: flex; flex-direction: column; min-height: 0;
+      border-right: 1px solid var(--border);
+    }
+    .pane:last-child { border-right: none; }
+    .pane-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border);
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+    }
+    .scroll { overflow: auto; flex: 1; padding: 8px; }
+    .file-item {
+      padding: 5px 8px; border-radius: 5px; cursor: pointer; font-family: var(--mono);
+      font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .file-item:hover { background: var(--surface-2); color: var(--fg); }
+    .file-item.active { background: var(--accent-soft); color: var(--accent); }
+    .editor-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    #editor {
+      flex: 1; width: 100%; resize: none; border: none; border-radius: 0;
+      background: var(--bg); font-family: var(--mono); font-size: 13px;
+      line-height: 1.55; padding: 14px 16px; tab-size: 4;
+    }
+    .results-drawer {
+      border-top: 1px solid var(--border); max-height: 180px; overflow: auto;
+      background: var(--surface); padding: 6px 10px; display: none;
+    }
+    .results-drawer.open { display: block; }
+    .hit {
+      font-family: var(--mono); font-size: 12px; padding: 4px 6px; border-radius: 4px;
+      cursor: pointer; color: var(--muted);
+    }
+    .hit:hover { background: var(--surface-2); color: var(--fg); }
+    .hit strong { color: var(--accent); font-weight: 500; }
+    .agent-controls {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 10px;
+      border-bottom: 1px solid var(--border); background: var(--surface);
+    }
+    .agent-controls .full { grid-column: 1 / -1; }
+    .agent-log { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+    }
+    .card.tool { border-left: 3px solid var(--accent); font-family: var(--mono); font-size: 11.5px; }
+    .card.diff { border-left: 3px solid var(--green); font-family: var(--mono); font-size: 11.5px; }
+    .agent-compose {
+      display: flex; flex-direction: column; gap: 6px; padding: 10px;
+      border-top: 1px solid var(--border); background: var(--surface);
+    }
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px; background: var(--surface); border-top: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+    }
+    .skills-box { border-top: 1px solid var(--border); padding: 8px 10px; max-height: 140px; overflow: auto; }
+    .skill-tag {
+      display: inline-block; font-family: var(--mono); font-size: 11px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      padding: 2px 6px; border-radius: 4px; margin: 2px 4px 2px 0; color: var(--fg);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span>GoDeep</span>
+        <span class="pill" id="root-label">loading...</span>
+      </div>
+      <div class="search-bar">
+        <input id="search-input" placeholder="Search code or symbols (Ctrl/Cmd+K)..." style="flex:1" />
+        <button id="search-btn">Search</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="pill" id="merkle-pill">blake3: —</span>
+        <button id="refresh-btn">Reindex</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="pane">
+        <div class="pane-head">
+          <span>Workspace Files</span>
+          <span id="file-count">0</span>
+        </div>
+        <div style="padding:8px 8px 0">
+          <input id="file-filter" placeholder="Filter files..." style="width:100%" />
+        </div>
+        <div class="scroll" id="file-list"></div>
+        <div class="skills-box">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">LOADED SKILLS</div>
+          <div id="skills-list">—</div>
+        </div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-head">
+          <span id="active-file">Select a file</span>
+          <div style="display:flex;gap:6px">
+            <span id="save-status" style="text-transform:none;font-family:var(--mono)"></span>
+            <button id="save-btn" class="primary" disabled>Save</button>
+          </div>
+        </div>
+        <div class="editor-wrap">
+          <textarea id="editor" spellcheck="false" placeholder="Select a file from the left tree to inspect or edit..."></textarea>
+          <div class="results-drawer" id="results-drawer"></div>
+        </div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-head">
+          <span>Agent Composer (ReAct)</span>
+          <span id="agent-state">idle</span>
+        </div>
+        <div class="agent-controls">
+          <select id="provider">
+            <option value="ollama">Ollama (Local)</option>
+            <option value="openai_compatible">llama.cpp / Local OpenAI</option>
+            <option value="openai">OpenAI (BYOK)</option>
+            <option value="anthropic">Anthropic (BYOK)</option>
+            <option value="gemini">Gemini (BYOK)</option>
+          </select>
+          <input id="model" value="qwen2.5-coder:7b" placeholder="Model name" />
+          <input id="base-url" class="full" placeholder="Optional base URL (e.g. http://127.0.0.1:11434)" />
+          <input id="api-key" class="full" type="password" placeholder="Optional BYOK API key (kept in browser only)" />
+        </div>
+        <div class="agent-log" id="agent-log">
+          <div class="card">Ready. Ask GoDeep to inspect files, search symbols, or propose diffs across your workspace.</div>
+        </div>
+        <div class="agent-compose">
+          <textarea id="agent-prompt" rows="3" placeholder="Ask GoDeep Agent..."></textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <label style="display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px">
+              <input type="checkbox" id="auto-apply" /> Auto-apply edits
+            </label>
+            <button id="send-btn" class="primary">Run Agent</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span id="status-left">GoDeep Portable Portal IDE — Apache-2.0</span>
+      <span id="status-right">macOS & Windows Single Binary</span>
+    </footer>
+  </div>
+
+  <script>
+    let allFiles = [];
+    let currentPath = null;
+
+    async function loadWorkspace() {
+      const [ws, files] = await Promise.all([
+        fetch('/api/workspace').then(r => r.json()),
+        fetch('/api/files').then(r => r.json()),
+      ]);
+      document.getElementById('root-label').textContent = ws.root;
+      document.getElementById('merkle-pill').textContent = 'blake3: ' + ws.root_hash.slice(0, 12);
+      document.getElementById('file-count').textContent = `${ws.file_count} files · ${ws.symbol_count} syms`;
+      const skillsEl = document.getElementById('skills-list');
+      skillsEl.innerHTML = ws.skills.length
+        ? ws.skills.map(s => `<span class="skill-tag" title="${escapeHtml(s.description)}">${escapeHtml(s.name)}</span>`).join('')
+        : '<span style="color:var(--muted)">No .agents/skills loaded</span>';
+      allFiles = files.files;
+      renderFiles();
+    }
+
+    function renderFiles() {
+      const q = document.getElementById('file-filter').value.trim().toLowerCase();
+      const list = document.getElementById('file-list');
+      const filtered = q ? allFiles.filter(f => f.toLowerCase().includes(q)) : allFiles;
+      list.innerHTML = filtered.slice(0, 500).map(f =>
+        `<div class="file-item ${f === currentPath ? 'active' : ''}" data-path="${escapeHtml(f)}">${escapeHtml(f)}</div>`
+      ).join('');
+      list.querySelectorAll('.file-item').forEach(el => {
+        el.onclick = () => openFile(el.dataset.path);
+      });
+    }
+
+    async function openFile(path) {
+      const res = await fetch('/api/file?path=' + encodeURIComponent(path));
+      if (!res.ok) return;
+      const data = await res.json();
+      currentPath = data.path;
+      document.getElementById('active-file').textContent = data.path;
+      document.getElementById('editor').value = data.content;
+      document.getElementById('save-btn').disabled = false;
+      document.getElementById('save-status').textContent = '';
+      renderFiles();
+    }
+
+    async function saveFile() {
+      if (!currentPath) return;
+      const content = document.getElementById('editor').value;
+      const res = await fetch('/api/file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: currentPath, content }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        document.getElementById('save-status').textContent = `Saved (+${data.diff.insertions}/-${data.diff.deletions})`;
+        document.getElementById('merkle-pill').textContent = 'blake3: ' + data.root_hash.slice(0, 12);
+      } else {
+        document.getElementById('save-status').textContent = 'Error: ' + (data.error || 'save failed');
+      }
+    }
+
+    async function runSearch() {
+      const q = document.getElementById('search-input').value.trim();
+      const drawer = document.getElementById('results-drawer');
+      if (!q) { drawer.classList.remove('open'); return; }
+      const data = await fetch('/api/search?q=' + encodeURIComponent(q)).then(r => r.json());
+      const items = [
+        ...data.symbols.map(s => `<div class="hit" data-path="${escapeHtml(s.path)}"><strong>[sym:${escapeHtml(s.kind)}]</strong> ${escapeHtml(s.symbol_name)} — ${escapeHtml(s.path)}:${s.start_line}</div>`),
+        ...data.hits.map(h => `<div class="hit" data-path="${escapeHtml(h.path)}"><strong>${escapeHtml(h.path)}:${h.line}</strong> ${escapeHtml(h.preview)}</div>`),
+      ];
+      drawer.innerHTML = items.length ? items.join('') : '<div class="hit">No matches.</div>';
+      drawer.classList.add('open');
+      drawer.querySelectorAll('.hit[data-path]').forEach(el => {
+        el.onclick = () => openFile(el.dataset.path);
+      });
+    }
+
+    async function runAgent() {
+      const prompt = document.getElementById('agent-prompt').value.trim();
+      if (!prompt) return;
+      const log = document.getElementById('agent-log');
+      const state = document.getElementById('agent-state');
+      state.textContent = 'running...';
+      appendCard(log, 'You:\n' + prompt, '');
+
+      const body = {
+        prompt,
+        provider: document.getElementById('provider').value,
+        model: document.getElementById('model').value.trim(),
+        base_url: document.getElementById('base-url').value.trim() || null,
+        api_key: document.getElementById('api-key').value.trim() || null,
+        auto_apply: document.getElementById('auto-apply').checked,
+      };
+      try {
+        const res = await fetch('/api/agent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          appendCard(log, 'Error: ' + (data.error || res.statusText), 'tool');
+        } else {
+          for (const step of data.steps) {
+            if (step.tool_call) {
+              appendCard(log, `Tool: ${step.tool_call.name}(${JSON.stringify(step.tool_call.args)})\n\n${(step.observation || '').slice(0, 800)}`, 'tool');
+            }
+          }
+          for (const d of data.proposed_diffs) {
+            appendCard(log, `Diff ${d.path} (+${d.insertions}/-${d.deletions}):\n${d.unified}`, 'diff');
+          }
+          appendCard(log, data.final_answer, '');
+          if (body.auto_apply) loadWorkspace();
+        }
+      } catch (err) {
+        appendCard(log, 'Network error: ' + err.message, 'tool');
+      } finally {
+        state.textContent = 'idle';
+        document.getElementById('agent-prompt').value = '';
+      }
+    }
+
+    function appendCard(container, text, cls) {
+      const div = document.createElement('div');
+      div.className = 'card ' + cls;
+      div.textContent = text;
+      container.appendChild(div);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    document.getElementById('file-filter').oninput = renderFiles;
+    document.getElementById('save-btn').onclick = saveFile;
+    document.getElementById('search-btn').onclick = runSearch;
+    document.getElementById('search-input').onkeydown = e => { if (e.key === 'Enter') runSearch(); };
+    document.getElementById('send-btn').onclick = runAgent;
+    document.getElementById('refresh-btn').onclick = async () => {
+      await fetch('/api/reindex', { method: 'POST' });
+      await loadWorkspace();
+    };
+    window.addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); document.getElementById('search-input').focus(); }
+    });
+
+    loadWorkspace();
+  </script>
+</body>
+</html>

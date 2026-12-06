@@ -1,10 +1,15 @@
-//! Thin native GPU shell for GoDeep.
+//! Thin presentation & portable Portal IDE shell for GoDeep.
 //!
-//! Business logic lives in the headless workspace crates so this shell stays
-//! thin and fast to compile. Future UI patches will wire `gpui-ce`,
-//! `gpui-component`, and `portable-pty` into these panel contracts.
+//! All business logic lives inside headless workspace crates so this shell stays
+//! thin, fast to compile, and portable across macOS and Windows.
+//!
+//! - **Phase 2 (Current):** Embedded local Portal IDE (`portal` module) + ACP-style CLI.
+//! - **Phase 3 (Next):** Native GPU shell (`gpui-ce`, `gpui-component`, `portable-pty`)
+//!   wired onto the exact same headless crates and `event-bus`.
 
-/// Top-level panels hosted by the native GPU workbench.
+pub mod portal;
+
+/// Top-level panels hosted by the GoDeep workbench (Portal + future GPUI shell).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkbenchPanel {
     FileTree,

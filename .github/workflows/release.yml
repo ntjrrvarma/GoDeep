@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/godeep-ide-ui" dist/
+          cp "target/${{ matrix.target }}/release/godeep" dist/
           cp LICENSE NOTICE README.md dist/
           tar -czf "godeep-${{ matrix.target }}.tar.gz" -C dist .
 
@@ -63,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/godeep-ide-ui.exe" dist/
+          Copy-Item "target/${{ matrix.target }}/release/godeep.exe" dist/
           Copy-Item LICENSE, NOTICE, README.md dist/
           Compress-Archive -Path dist/* -DestinationPath "godeep-${{ matrix.target }}.zip"
 
