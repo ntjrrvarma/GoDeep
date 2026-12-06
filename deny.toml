@@ -6,15 +6,11 @@ all-features = false
 no-default-features = false
 
 [advisories]
-version = 2
-db-path = "~/.cargo/advisory-db"
-db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = []
 
 [licenses]
-version = 2
 # Only permissive licenses are allowed. Any copyleft license (GPL-2.0, GPL-3.0,
-# AGPL-3.0, LGPL-*, etc.) is automatically rejected because it is not listed here.
+# AGPL-3.0, LGPL-*, SSPL-*, etc.) is automatically rejected.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -24,6 +20,7 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
