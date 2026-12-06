@@ -1559,8 +1559,8 @@ impl eframe::App for GoDeepApp {
                             .unwrap_or_default()
                             .to_string();
                         let mut layouter =
-                            move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                                let mut job = crate::syntax::highlight_to_layout_job(buf.as_str(), &ext);
+                            move |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                let mut job = crate::syntax::highlight_to_layout_job(text, &ext);
                                 job.wrap.max_width = wrap_width;
                                 ui.fonts(|f| f.layout_job(job))
                             };
