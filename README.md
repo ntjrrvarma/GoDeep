@@ -26,12 +26,18 @@ All business logic lives inside headless crates so `crates/ide-ui` remains thin,
 
 ---
 
-## Desktop Installers (macOS & Windows)
+## Releases: Installable vs. Portable (macOS, Windows & Linux)
 
-GitHub Actions ([release.yml](.github/workflows/release.yml)) automatically builds native desktop installers on every `v*` tag or manual workflow dispatch:
-- **macOS (Apple Silicon):** `GoDeep-macos-arm64.dmg` (drag `GoDeep.app` into `/Applications`)
-- **Windows (x64):** `GoDeep-Setup-x64.exe` (Inno Setup native desktop installer with Start Menu & optional Desktop shortcut)
-- **Linux (x64):** `GoDeep-linux-x64.tar.gz`
+GoDeep provides **two separate release workflows** in GitHub Actions, each bundling its own dedicated user guide:
+
+1. **Installable Desktop Apps** ([release-installer.yml](.github/workflows/release-installer.yml) · Guide: [docs/README-INSTALLABLE.md](docs/README-INSTALLABLE.md)):
+   - **macOS (Apple Silicon):** `GoDeep-macos-arm64.dmg` (drag `GoDeep.app` into `/Applications`)
+   - **Windows (x64):** `GoDeep-Setup-x64.exe` (Inno Setup wizard with Start Menu & optional Desktop shortcut)
+   - **Linux (x64):** `GoDeep-linux-x64-installer.tar.gz` (`install.sh`)
+2. **Portable Zero-Install Binaries** ([release-portable.yml](.github/workflows/release-portable.yml) · Guide: [docs/README-PORTABLE.md](docs/README-PORTABLE.md)):
+   - **macOS (Apple Silicon):** `GoDeep-macos-arm64-portable.tar.gz`
+   - **Windows (x64):** `GoDeep-windows-x64-portable.zip`
+   - **Linux (x64):** `GoDeep-linux-x64-portable.tar.gz`
 
 ---
 

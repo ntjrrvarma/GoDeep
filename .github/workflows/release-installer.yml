@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-macos:
-    name: Build macOS Desktop App (.dmg)
+  build-macos-installer:
+    name: Build macOS Installer (.dmg)
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -28,31 +28,38 @@ jobs:
       - name: Build macOS release binary
         run: cargo build --release --target aarch64-apple-darwin -p godeep-ide-ui
 
-      - name: Bundle GoDeep.app, .dmg, and portable macOS archive
+      - name: Bundle GoDeep.app, generate README, and create .dmg
         shell: bash
         run: |
           APP_DIR="dist/GoDeep.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist/dmg_root dist/portable_macos
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist/dmg_root
           cp target/aarch64-apple-darwin/release/godeep "$APP_DIR/Contents/MacOS/godeep"
           chmod +x "$APP_DIR/Contents/MacOS/godeep"
           cp packaging/macos/Info.plist "$APP_DIR/Contents/Info.plist"
           cp LICENSE NOTICE "$APP_DIR/Contents/Resources/"
+          cp docs/README-INSTALLABLE.md dist/dmg_root/README.md
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Build Metadata"
+            echo "- **Edition:** Installable Desktop App"
+            echo "- **Ref:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Target:** \`aarch64-apple-darwin\`"
+          } >> dist/dmg_root/README.md
           cp -R "$APP_DIR" dist/dmg_root/
           ln -s /Applications dist/dmg_root/Applications
           hdiutil create -volname "GoDeep" -srcfolder dist/dmg_root -ov -format UDZO dist/GoDeep-macos-arm64.dmg
-          cp target/aarch64-apple-darwin/release/godeep LICENSE NOTICE README.md dist/portable_macos/
-          tar -czf dist/GoDeep-macos-arm64-portable.tar.gz -C dist/portable_macos .
 
-      - name: Upload macOS DMG & portable artifacts
+      - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GoDeep-macos-arm64
-          path: |
-            dist/GoDeep-macos-arm64.dmg
-            dist/GoDeep-macos-arm64-portable.tar.gz
+          name: GoDeep-macos-arm64-installer
+          path: dist/GoDeep-macos-arm64.dmg
 
-  build-windows:
-    name: Build Windows Desktop Installer (.exe)
+  build-windows-installer:
+    name: Build Windows Installer (.exe)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -69,10 +76,24 @@ jobs:
       - name: Build Windows release binary
         run: cargo build --release --target x86_64-pc-windows-msvc -p godeep-ide-ui
 
-      - name: Build Inno Setup installer and portable Windows zip
+      - name: Generate installer README and build Inno Setup wizard
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist, dist/portable_win | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item docs/README-INSTALLABLE.md dist/README.md -Force
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $lines = @(
+            "",
+            "---",
+            "",
+            "## Build Metadata",
+            "- **Edition:** Installable Desktop App",
+            "- **Ref:** ``$env:GITHUB_REF_NAME``",
+            "- **Commit:** ``$shortSha``",
+            "- **Target:** ``x86_64-pc-windows-msvc``"
+          )
+          Add-Content -Path dist/README.md -Value $lines -Encoding UTF8
+
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -86,19 +107,15 @@ jobs:
             $isccPath = $iscc.Source
           }
           & $isccPath packaging\windows\godeep.iss
-          Copy-Item target\x86_64-pc-windows-msvc\release\godeep.exe, LICENSE, NOTICE, README.md dist/portable_win/
-          Compress-Archive -Path dist/portable_win/* -DestinationPath dist/GoDeep-windows-x64-portable.zip -Force
 
-      - name: Upload Windows installer & portable artifacts
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GoDeep-windows-x64
-          path: |
-            dist/GoDeep-Setup-x64.exe
-            dist/GoDeep-windows-x64-portable.zip
+          name: GoDeep-windows-x64-installer
+          path: dist/GoDeep-Setup-x64.exe
 
-  build-linux:
-    name: Build Linux Desktop Binary (.tar.gz)
+  build-linux-installer:
+    name: Build Linux Installer Bundle (.tar.gz)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -120,35 +137,55 @@ jobs:
       - name: Build Linux release binary
         run: cargo build --release --target x86_64-unknown-linux-gnu -p godeep-ide-ui
 
-      - name: Package Linux archive
+      - name: Package Linux installer bundle
         shell: bash
         run: |
-          mkdir -p dist/linux_pkg
-          cp target/x86_64-unknown-linux-gnu/release/godeep dist/linux_pkg/
-          cp LICENSE NOTICE README.md dist/linux_pkg/
-          tar -czf dist/GoDeep-linux-x64.tar.gz -C dist/linux_pkg .
+          mkdir -p dist/linux_installer
+          cp target/x86_64-unknown-linux-gnu/release/godeep LICENSE NOTICE dist/linux_installer/
+          cp docs/README-INSTALLABLE.md dist/linux_installer/README.md
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Build Metadata"
+            echo "- **Edition:** Installable Desktop App"
+            echo "- **Ref:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Target:** \`x86_64-unknown-linux-gnu\`"
+          } >> dist/linux_installer/README.md
+          cat << 'EOF' > dist/linux_installer/install.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DEST="${HOME}/.local/bin"
+          mkdir -p "$DEST"
+          cp "$(dirname "$0")/godeep" "$DEST/godeep"
+          chmod +x "$DEST/godeep"
+          echo "Installed GoDeep to $DEST/godeep"
+          EOF
+          chmod +x dist/linux_installer/install.sh
+          tar -czf dist/GoDeep-linux-x64-installer.tar.gz -C dist/linux_installer .
 
-      - name: Upload Linux artifact
+      - name: Upload Linux installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GoDeep-linux-x64
-          path: dist/GoDeep-linux-x64.tar.gz
+          name: GoDeep-linux-x64-installer
+          path: dist/GoDeep-linux-x64-installer.tar.gz
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-macos, build-windows, build-linux]
+  publish-installer-release:
+    name: Publish GitHub Release (Installers)
+    needs: [build-macos-installer, build-windows-installer, build-linux-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all desktop artifacts
+      - name: Download all installer artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Attach installers to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

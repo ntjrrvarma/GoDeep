@@ -1,0 +1,120 @@
+name: Release Portable Binaries
+
+on:
+  push:
+    tags:
+      - "portable-*"
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-portable:
+    name: Build Portable Binary (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_name: GoDeep-macos-arm64-portable
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: GoDeep-windows-x64-portable
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: GoDeep-linux-x64-portable
+            archive: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux GUI & TLS build headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} -p godeep-ide-ui
+
+      - name: Package portable archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/portable
+          cp "target/${{ matrix.target }}/release/godeep" LICENSE NOTICE dist/portable/
+          chmod +x dist/portable/godeep
+          cp docs/README-PORTABLE.md dist/portable/README.md
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Build Metadata"
+            echo "- **Edition:** Portable (Zero-Install)"
+            echo "- **Ref:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Target:** \`${{ matrix.target }}\`"
+          } >> dist/portable/README.md
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist/portable .
+
+      - name: Package portable archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/godeep.exe", LICENSE, NOTICE dist/portable/
+          Copy-Item docs/README-PORTABLE.md dist/portable/README.md -Force
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $lines = @(
+            "",
+            "---",
+            "",
+            "## Build Metadata",
+            "- **Edition:** Portable (Zero-Install)",
+            "- **Ref:** ``$env:GITHUB_REF_NAME``",
+            "- **Commit:** ``$shortSha``",
+            "- **Target:** ``${{ matrix.target }}``"
+          )
+          Add-Content -Path dist/portable/README.md -Value $lines -Encoding UTF8
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/${{ matrix.artifact_name }}.zip" -Force
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.artifact_name }}.${{ matrix.archive }}
+
+  publish-portable-release:
+    name: Publish GitHub Release (Portable)
+    needs: build-portable
+    if: startsWith(github.ref, 'refs/tags/portable-') || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all portable artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach portable archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
