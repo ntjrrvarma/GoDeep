@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/event-bus",
+    "crates/editor-core",
+    "crates/index-core",
+    "crates/llm-router",
+    "crates/agent-core",
+    "crates/ide-ui",
+    "crates/lsp-client",
+    "crates/mcp-host",
+    "crates/org-pack",
+    "crates/comms-suite",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+authors = ["GoDeep Contributors"]
+description = "Pure-Rust, GPU-accelerated AI IDE and organization-ready workspace"
+
+[workspace.dependencies]
+# Internal crates
+godeep-event-bus = { path = "crates/event-bus" }
+godeep-editor-core = { path = "crates/editor-core" }
+godeep-index-core = { path = "crates/index-core" }
+godeep-llm-router = { path = "crates/llm-router" }
+godeep-agent-core = { path = "crates/agent-core" }
+godeep-lsp-client = { path = "crates/lsp-client" }
+godeep-mcp-host = { path = "crates/mcp-host" }
+godeep-org-pack = { path = "crates/org-pack" }
+godeep-comms-suite = { path = "crates/comms-suite" }
+
+# Async & HTTP
+async-stream = "0.3"
+futures-core = "0.3"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Serialization & Error Handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+

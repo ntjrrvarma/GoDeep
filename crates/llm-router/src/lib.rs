@@ -1,0 +1,122 @@
+//! Unified async streaming LLM router supporting local endpoints
+//! (Ollama, llama.cpp / OpenAI-compatible) and BYOK cloud providers
+//! (OpenAI, Anthropic, Gemini).
+
+pub mod types;
+pub mod wire;
+
+use std::pin::Pin;
+use std::time::Duration;
+
+use async_stream::try_stream;
+use futures_core::Stream;
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+pub use types::{
+    ChatRequest, LlmError, Message, ProviderConfig, ProviderKind, Role, StreamChunk, TokenUsage,
+};
+pub use wire::{build_request, parse_stream_line, LineFramer, PreparedRequest};
+
+/// Boxed async stream of incremental LLM token chunks.
+pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + Send>>;
+
+/// Async streaming client for local and BYOK LLM providers.
+#[derive(Debug, Clone)]
+pub struct LlmRouter {
+    client: reqwest::Client,
+    config: ProviderConfig,
+}
+
+impl LlmRouter {
+    pub fn new(config: ProviderConfig) -> Result<Self, LlmError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()?;
+        Ok(Self { client, config })
+    }
+
+    /// Connect to a local Ollama server at `http://127.0.0.1:11434`.
+    pub fn local_ollama() -> Result<Self, LlmError> {
+        Self::new(ProviderConfig::ollama_default())
+    }
+
+    /// Build a BYOK OpenAI router from `OPENAI_API_KEY`.
+    pub fn from_env_openai() -> Result<Self, LlmError> {
+        let key = std::env::var("OPENAI_API_KEY")
+            .map_err(|_| LlmError::MissingApiKey("OpenAI (OPENAI_API_KEY)"))?;
+        Self::new(ProviderConfig::openai(key))
+    }
+
+    /// Build a BYOK Anthropic router from `ANTHROPIC_API_KEY`.
+    pub fn from_env_anthropic() -> Result<Self, LlmError> {
+        let key = std::env::var("ANTHROPIC_API_KEY")
+            .map_err(|_| LlmError::MissingApiKey("Anthropic (ANTHROPIC_API_KEY)"))?;
+        Self::new(ProviderConfig::anthropic(key))
+    }
+
+    /// Build a BYOK Gemini router from `GEMINI_API_KEY`.
+    pub fn from_env_gemini() -> Result<Self, LlmError> {
+        let key = std::env::var("GEMINI_API_KEY")
+            .map_err(|_| LlmError::MissingApiKey("Gemini (GEMINI_API_KEY)"))?;
+        Self::new(ProviderConfig::gemini(key))
+    }
+
+    pub fn provider_kind(&self) -> ProviderKind {
+        self.config.kind()
+    }
+
+    /// Initiate a streaming chat completion request.
+    pub async fn stream_chat(&self, request: ChatRequest) -> Result<ChunkStream, LlmError> {
+        let prepared = wire::build_request(&self.config, &request)?;
+        let kind = self.config.kind();
+
+        let mut headers = HeaderMap::new();
+        for (k, v) in prepared.headers {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| LlmError::InvalidConfig(format!("invalid header name {k}: {e}")))?;
+            let value = HeaderValue::from_str(&v)
+                .map_err(|e| LlmError::InvalidConfig(format!("invalid header value: {e}")))?;
+            headers.insert(name, value);
+        }
+
+        let response = self
+            .client
+            .post(&prepared.url)
+            .headers(headers)
+            .json(&prepared.body)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(LlmError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let mut byte_stream = response.bytes_stream();
+        let stream = try_stream! {
+            let mut framer = wire::LineFramer::default();
+
+            while let Some(next_bytes) = byte_stream.next().await {
+                let bytes = next_bytes?;
+                for line in framer.push_bytes(&bytes) {
+                    if let Some(chunk) = wire::parse_stream_line(kind, &line)? {
+                        yield chunk;
+                    }
+                }
+            }
+
+            if let Some(trailing) = framer.finish() {
+                if let Some(chunk) = wire::parse_stream_line(kind, &trailing)? {
+                    yield chunk;
+                }
+            }
+        };
+
+        Ok(Box::pin(stream))
+    }
+}

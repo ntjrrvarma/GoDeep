@@ -1,0 +1,16 @@
+# Local AI Playbook & Agent Skills (do not push)
+/.agents/
+/AI_ECOSYSTEM_PLAYBOOK.md
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local environment & secrets
+.env
+.env.local
+
+# OS metadata (macOS / Windows)
+.DS_Store
+Thumbs.db

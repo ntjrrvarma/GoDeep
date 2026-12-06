@@ -1,0 +1,88 @@
+# GoDeep
+
+A pure-Rust, GPU-accelerated AI IDE and organization-ready workspace licensed under **Apache-2.0**.
+
+## Workspace Architecture
+
+All business logic lives inside headless crates so `crates/ide-ui` remains thin and fast to compile.
+
+### Core Crates
+| Crate | Purpose | Status |
+| --- | --- | --- |
+| `crates/event-bus` | Typed pub/sub event bus & command registry | Skeleton |
+| `crates/editor-core` | Rope/piece-table buffer, multi-cursor edits, Tree-sitter AST, diff engine | Skeleton |
+| `crates/index-core` | `blake3` Merkle-tree hashing, `tree-sitter` symbol chunking, lexical search | Skeleton |
+| `crates/llm-router` | Unified async streaming client (Ollama, `llama.cpp`, OpenAI, Anthropic, Gemini) | **Working + Unit Tests** |
+| `crates/agent-core` | ReAct/plan-execute loop, `git2` worktree isolation, **`skill_loader`** (`AI_ECOSYSTEM_PLAYBOOK.md`, `AGENTS.md`, `.agents/skills/*/SKILL.md`) | **`skill_loader` Working + Unit Tests** |
+| `crates/ide-ui` | Thin native GPU shell (`gpui-ce`, `gpui-component`, `portable-pty`) | Bootstrap Shell |
+
+### Future-Proof Hook Crates
+| Crate | Purpose |
+| --- | --- |
+| `crates/lsp-client` | LSP diagnostics & agent auto-fix loops |
+| `crates/mcp-host` | `.mcp.json` tool hosting & WASM plugin sandbox |
+| `crates/org-pack` | Work email OIDC login, `org-pack.toml` policy bundles, offline `ed25519-dalek` seat checks |
+| `crates/comms-suite` | `matrix-sdk` channels, `livekit` voice/screen-share huddles, email triage |
+
+---
+
+## Step-by-Step Build Instructions
+
+### macOS (Apple Silicon & Intel)
+
+1. **Install Xcode Command Line Tools** (provides the Clang linker and Metal SDK for future `gpui-ce` GPU rendering):
+   ```zsh
+   xcode-select --install
+   ```
+2. **Install Rust (`rustup`):**
+   ```zsh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   rustc --version
+   cargo --version
+   ```
+3. **Install `cargo-deny`:**
+   ```zsh
+   cargo install --locked cargo-deny
+   ```
+4. **Build, test, and verify licenses:**
+   ```zsh
+   cargo test --workspace
+   cargo clippy --workspace --all-targets
+   cargo deny check
+   cargo run -p godeep-ide-ui
+   ```
+
+---
+
+### Windows (x64 MSVC)
+
+1. **Install MSVC C++ Build Tools** (required for the `x86_64-pc-windows-msvc` linker):
+   ```powershell
+   winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+   *(Alternatively, install **Build Tools for Visual Studio 2022** manually and select the **"Desktop development with C++"** workload.)*
+2. **Install Rust (`rustup`), then close and reopen PowerShell:**
+   ```powershell
+   winget install Rustlang.Rustup
+   rustc --version
+   cargo --version
+   ```
+3. **Install `cargo-deny`:**
+   ```powershell
+   cargo install --locked cargo-deny
+   ```
+4. **Build, test, and verify licenses:**
+   ```powershell
+   cargo test --workspace
+   cargo test -p godeep-llm-router -- --nocapture
+   cargo test -p godeep-agent-core -- --nocapture
+   cargo clippy --workspace --all-targets
+   cargo deny check
+   cargo run -p godeep-ide-ui
+   ```
+
+> **Cross-Platform Notes (`macOS` + `Windows`):**
+> - **TLS:** `reqwest` uses `native-tls` — Apple `Security.framework` on macOS and Windows Schannel on Windows — both permissively licensed with zero OpenSSL build dependencies.
+> - **Line Endings:** `.gitattributes` normalizes source files to `LF`, and both `LineFramer` (`llm-router`) and `skill_loader` (`agent-core`) handle `LF` and `CRLF` cleanly.
+> - **License Policy (`deny.toml`):** Only permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`) are allowed; copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected automatically.

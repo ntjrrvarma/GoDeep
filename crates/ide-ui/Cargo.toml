@@ -1,0 +1,15 @@
+[package]
+name = "godeep-ide-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+godeep-agent-core = { workspace = true }
+godeep-editor-core = { workspace = true }
+godeep-event-bus = { workspace = true }
+godeep-index-core = { workspace = true }
+godeep-llm-router = { workspace = true }
+
+[lints]
+workspace = true
