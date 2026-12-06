@@ -3,18 +3,45 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use godeep_agent_core::{run_react_turn, AgentRunConfig, WorkspaceContext};
+use godeep_ide_ui::app::run_desktop;
+use godeep_ide_ui::config::resolve_provider_config;
 use godeep_ide_ui::platform;
-use godeep_ide_ui::portal::{resolve_provider_config, serve_portal};
 use godeep_ide_ui::WorkbenchShell;
 use godeep_index_core::{CodebaseIndexer, WorkspaceIndex};
 use godeep_llm_router::LlmRouter;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("status");
+    let first = args.first().map(String::as_str);
 
-    match run_command(cmd, &args).await {
+    let dir = parse_flag(&args, "--dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // Default (no subcommand or `--dir <path>`): launch the native GPU desktop IDE.
+    if first.is_none() || first == Some("--dir") || first == Some("gui") {
+        return match run_desktop(dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let cmd = first.unwrap_or("status");
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: failed to start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(run_cli(cmd, &args, dir)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -23,11 +50,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
-    let dir = parse_flag(args, "--dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
+async fn run_cli(cmd: &str, args: &[String], dir: PathBuf) -> Result<(), String> {
     match cmd {
         "status" => {
             let shell = WorkbenchShell::default_layout();
@@ -35,7 +58,7 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
             let index = WorkspaceIndex::build(&dir).map_err(|e| e.to_string())?;
             let ctx = WorkspaceContext::load(&dir).map_err(|e| e.to_string())?;
 
-            println!("GoDeep Portable IDE ({}/{})", plat.os, plat.arch);
+            println!("GoDeep Native Desktop IDE ({}/{})", plat.os, plat.arch);
             println!("Workspace: {}", dir.display());
             println!(
                 "Platform: shell={}, shortcut={}",
@@ -58,16 +81,8 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
                     playbook.repo_references.len()
                 );
             }
-            println!("\nRun `godeep portal --open` to launch the local Portal IDE.");
+            println!("\nRun `godeep` to launch the native GPU desktop application.");
             Ok(())
-        }
-
-        "portal" => {
-            let port = parse_flag(args, "--port")
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(7700);
-            let open_browser = args.iter().any(|a| a == "--open");
-            serve_portal(dir, port, open_browser).await
         }
 
         "index" => {
@@ -103,6 +118,7 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
             let model = parse_flag(args, "--model").unwrap_or("qwen2.5-coder:7b");
             let base_url = parse_flag(args, "--base-url");
             let auto_apply = args.iter().any(|a| a == "--apply");
+            let allow_checks = args.iter().any(|a| a == "--verify");
 
             let cfg = resolve_provider_config(provider, base_url, None)?;
             let router = LlmRouter::new(cfg).map_err(|e| e.to_string())?;
@@ -111,6 +127,7 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
 
             let mut run_cfg = AgentRunConfig::new(model);
             run_cfg.auto_apply_edits = auto_apply;
+            run_cfg.allow_check_commands = allow_checks;
 
             let result = run_react_turn(&router, &dir, &index, &ctx, prompt, &run_cfg)
                 .await
@@ -136,13 +153,13 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
 
         "-h" | "--help" | "help" => {
             println!(
-                "GoDeep — Portable Pure-Rust AI IDE (macOS & Windows)\n\n\
+                "GoDeep — Pure-Rust GPU Native AI IDE (macOS & Windows)\n\n\
                  USAGE:\n  \
-                   godeep status [--dir <path>]\n  \
-                   godeep portal [--port 7700] [--dir <path>] [--open]\n  \
-                   godeep index [--dir <path>]\n  \
-                   godeep search <query> [--dir <path>]\n  \
-                   godeep ask \"<prompt>\" [--provider ollama|openai|anthropic|gemini] [--model <name>] [--apply]\n"
+                   godeep [--dir <path>]               Launch the native GPU desktop IDE\n  \
+                   godeep status [--dir <path>]        Print index, rules, and skill summary\n  \
+                   godeep index [--dir <path>]         Print blake3 Merkle index\n  \
+                   godeep search <query> [--dir <path>] Fast regex search\n  \
+                   godeep ask \"<prompt>\" [--provider ollama|openai|anthropic|gemini] [--model <name>] [--apply] [--verify]\n"
             );
             Ok(())
         }

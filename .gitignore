@@ -19,3 +19,6 @@ Thumbs.db
 /V1/
 /godeep-*.zip
 /godeep-*.tar.gz
+
+# Local portable IDE state
+/.godeep/

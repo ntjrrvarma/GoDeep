@@ -21,9 +21,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Linux TLS build headers
+      - name: Install Linux GUI & TLS build headers
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,8 +41,8 @@ jobs:
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Smoke test headless shell
-        run: cargo run -p godeep-ide-ui
+      - name: Smoke test headless CLI mode
+        run: cargo run -p godeep-ide-ui -- status
 
   license-audit:
     name: License & Advisory Audit (cargo-deny)

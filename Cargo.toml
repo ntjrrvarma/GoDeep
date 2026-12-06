@@ -33,9 +33,9 @@ godeep-mcp-host = { path = "crates/mcp-host" }
 godeep-org-pack = { path = "crates/org-pack" }
 godeep-comms-suite = { path = "crates/comms-suite" }
 
-# Async, HTTP & Local Portal
+# Async, HTTP & Native GPU Desktop UI
 async-stream = "0.3"
-axum = "0.8"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 futures-core = "0.3"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }

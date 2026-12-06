@@ -1,11 +1,12 @@
 //! Multi-turn ReAct agent loop with sandboxed workspace tools, inbuilt Karpathy
-//! discipline + skill-loader prompt injection, live token streaming, and 1-click
-//! unified diff proposals.
+//! discipline + skill-loader prompt injection, Goal-Driven `run_check` verification,
+//! live token streaming, and 1-click unified diff proposals.
 
 use std::fs;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use godeep_editor_core::{compute_unified_diff, FileDiff};
@@ -14,9 +15,13 @@ use godeep_llm_router::{ChatRequest, LlmError, LlmRouter, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::checkpoint::CheckpointStore;
 use crate::skill_loader::WorkspaceContext;
+
+const CHECK_CMD_TIMEOUT_SECS: u64 = 45;
 
 /// Errors emitted during an autonomous agent turn.
 #[derive(Debug, Error)]
@@ -27,6 +32,15 @@ pub enum AgentError {
     PathTraversal(String),
     #[error("tool error: {0}")]
     Tool(String),
+}
+
+/// Active editor file/selection context attached to an agent or inline edit turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveFileContext {
+    pub path: String,
+    pub selected_text: Option<String>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
 }
 
 /// A parsed tool invocation emitted by the LLM inside a ```tool``` fence.
@@ -81,7 +95,10 @@ pub struct AgentRunConfig {
     pub model: String,
     pub max_steps: usize,
     pub auto_apply_edits: bool,
+    pub allow_check_commands: bool,
     pub temperature: Option<f32>,
+    pub active_context: Option<ActiveFileContext>,
+    pub pinned_files: Vec<String>,
 }
 
 impl AgentRunConfig {
@@ -90,7 +107,10 @@ impl AgentRunConfig {
             model: model.into(),
             max_steps: 6,
             auto_apply_edits: false,
+            allow_check_commands: false,
             temperature: Some(0.2),
+            active_context: None,
+            pinned_files: Vec::new(),
         }
     }
 }
@@ -171,6 +191,39 @@ pub fn resolve_safe_path(root: &Path, rel: &str) -> Result<PathBuf, AgentError> 
     Ok(root.join(clean))
 }
 
+/// Validate whether a command is permitted for the Goal-Driven `run_check` tool.
+/// Blocks shell chaining/redirection operators and restricts to safe build/test commands.
+pub fn is_allowed_check_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains(['&', '|', ';', '`', '$', '>', '<', '\n', '\r']) {
+        return false;
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "npm test",
+        "npm run lint",
+        "npm run build",
+        "npm run test",
+        "pnpm test",
+        "pnpm run",
+        "pytest",
+        "python -m pytest",
+        "go test",
+        "go vet",
+        "git status",
+        "git diff",
+    ];
+    ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| trimmed == *prefix || trimmed.starts_with(&format!("{prefix} ")))
+}
+
 /// Extract the first fenced ```tool ... ``` JSON call from an LLM response.
 pub fn parse_tool_call(text: &str) -> Option<ToolCall> {
     let start_marker = "```tool";
@@ -183,7 +236,7 @@ pub fn parse_tool_call(text: &str) -> Option<ToolCall> {
     serde_json::from_str::<ToolCall>(json_str).ok()
 }
 
-/// Execute a single tool call against the workspace root & index.
+/// Execute a single synchronous workspace tool call against `root` and `index`.
 pub fn execute_tool(
     root: &Path,
     index: &WorkspaceIndex,
@@ -288,6 +341,8 @@ pub fn execute_tool(
             let diff = compute_unified_diff(rel, &old_content, new_content);
 
             if auto_apply_edits {
+                let checkpoints = CheckpointStore::new(root);
+                let _ = checkpoints.capture_before_write(rel, format!("Agent auto-edit: {rel}"));
                 if let Some(parent) = full_path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| AgentError::Tool(format!("mkdir failed: {e}")))?;
@@ -297,7 +352,7 @@ pub fn execute_tool(
             }
 
             let status = if auto_apply_edits {
-                "Applied edit"
+                "Applied edit (checkpoint saved)"
             } else {
                 "Proposed diff (awaiting 1-click Apply)"
             };
@@ -317,9 +372,56 @@ pub fn execute_tool(
     }
 }
 
+async fn execute_check_tool(root: &Path, call: &ToolCall) -> Result<String, AgentError> {
+    let cmd = call
+        .args
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AgentError::Tool("run_check requires `command`".into()))?;
+
+    if !is_allowed_check_command(cmd) {
+        return Err(AgentError::Tool(format!(
+            "command `{cmd}` is not in the safe run_check allowlist"
+        )));
+    }
+
+    let mut parts = cmd.split_whitespace();
+    let program = parts
+        .next()
+        .ok_or_else(|| AgentError::Tool("empty command".into()))?;
+    let args: Vec<&str> = parts.collect();
+
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root);
+
+    let timed =
+        tokio::time::timeout(Duration::from_secs(CHECK_CMD_TIMEOUT_SECS), command.output()).await;
+    match timed {
+        Ok(Ok(out)) => {
+            let code = out.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("exit_code={code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+            let truncated: String = combined.chars().take(4000).collect();
+            Ok(truncated)
+        }
+        Ok(Err(e)) => Err(AgentError::Tool(format!(
+            "failed to run `{program}`: {e}"
+        ))),
+        Err(_) => Ok(format!("Timed out after {CHECK_CMD_TIMEOUT_SECS}s.")),
+    }
+}
+
 /// Build the ReAct system prompt combining inbuilt Karpathy rules, workspace
 /// skills/playbook, and the structured tool schema.
 pub fn build_react_system_prompt(context: &WorkspaceContext) -> String {
+    build_react_system_prompt_with_options(context, false)
+}
+
+pub fn build_react_system_prompt_with_options(
+    context: &WorkspaceContext,
+    allow_check_commands: bool,
+) -> String {
     let mut prompt = String::from(
         "You are GoDeep, a fast native Rust AI coding agent.\n\
          You may inspect or edit the workspace by emitting a single fenced JSON block:\n\
@@ -331,9 +433,16 @@ pub fn build_react_system_prompt(context: &WorkspaceContext) -> String {
          - read_file: {\"path\": string}\n\
          - search_code: {\"query\": string, \"limit\"?: number}\n\
          - find_symbols: {\"query\": string, \"limit\"?: number}\n\
-         - propose_edit: {\"path\": string, \"content\": string}\n\
-         When you have enough information, reply directly without a ```tool``` block.\n",
+         - propose_edit: {\"path\": string, \"content\": string}\n",
     );
+
+    if allow_check_commands {
+        prompt.push_str(
+            "- run_check: {\"command\": string} (safe allowlisted build/test commands like `cargo test`, `cargo clippy`, `npm test`, `pytest`, `go test` to verify your changes before finishing)\n",
+        );
+    }
+
+    prompt.push_str("When you have enough information, reply directly without a ```tool``` block.\n");
 
     let ctx_text = context.render_system_prompt();
     if !ctx_text.is_empty() {
@@ -341,6 +450,45 @@ pub fn build_react_system_prompt(context: &WorkspaceContext) -> String {
         prompt.push_str(&ctx_text);
     }
     prompt
+}
+
+/// Enrich a user prompt with active editor file/selection and pinned `@file` context.
+pub fn format_user_prompt_with_context(
+    root: &Path,
+    user_prompt: &str,
+    config: &AgentRunConfig,
+) -> String {
+    let mut sections = Vec::new();
+
+    if let Some(active) = &config.active_context {
+        let mut block = format!("Active editor file: `{}`", active.path);
+        if let (Some(start), Some(end)) = (active.start_line, active.end_line) {
+            block.push_str(&format!(" (lines {start}-{end})"));
+        }
+        if let Some(sel) = active.selected_text.as_deref().filter(|s| !s.trim().is_empty()) {
+            block.push_str("\nSelected code:\n```\n");
+            block.push_str(sel);
+            block.push_str("\n```");
+        }
+        sections.push(block);
+    }
+
+    for rel in config.pinned_files.iter().take(5) {
+        let Ok(full) = resolve_safe_path(root, rel) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&full) else {
+            continue;
+        };
+        let snippet: String = content.chars().take(4000).collect();
+        sections.push(format!("Pinned file `{rel}`:\n```\n{snippet}\n```"));
+    }
+
+    if sections.is_empty() {
+        user_prompt.to_string()
+    } else {
+        format!("{}\n\nUser request:\n{user_prompt}", sections.join("\n\n"))
+    }
 }
 
 /// Run a multi-turn ReAct agent loop without live streaming events.
@@ -365,9 +513,13 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
     config: &AgentRunConfig,
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
 ) -> Result<AgentTurnResult, AgentError> {
+    let enriched_prompt = format_user_prompt_with_context(root, user_prompt, config);
     let mut messages = vec![
-        Message::system(build_react_system_prompt(context)),
-        Message::user(user_prompt),
+        Message::system(build_react_system_prompt_with_options(
+            context,
+            config.allow_check_commands,
+        )),
+        Message::user(enriched_prompt),
     ];
 
     let max_steps = config.max_steps.max(1);
@@ -393,10 +545,24 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
                 let _ = sender.send(AgentEvent::ToolCall { call: call.clone() });
             }
 
-            let (obs, maybe_edit) = match execute_tool(root, index, &call, config.auto_apply_edits)
-            {
-                Ok(res) => res,
-                Err(err) => (format!("Tool error: {err}"), None),
+            let (obs, maybe_edit) = if call.name == "run_check" {
+                if config.allow_check_commands {
+                    match execute_check_tool(root, &call).await {
+                        Ok(out) => (out, None),
+                        Err(err) => (format!("Tool error: {err}"), None),
+                    }
+                } else {
+                    (
+                        "Tool error: run_check is disabled (enable Verify / Self-Check toggle to allow)."
+                            .to_string(),
+                        None,
+                    )
+                }
+            } else {
+                match execute_tool(root, index, &call, config.auto_apply_edits) {
+                    Ok(res) => res,
+                    Err(err) => (format!("Tool error: {err}"), None),
+                }
             };
 
             if let Some(sender) = &tx {
@@ -505,6 +671,33 @@ mod tests {
     }
 
     #[test]
+    fn allows_safe_check_commands_and_blocks_shell_chaining() {
+        assert!(is_allowed_check_command("cargo test --workspace"));
+        assert!(is_allowed_check_command("cargo clippy --all-targets"));
+        assert!(is_allowed_check_command("pytest"));
+        assert!(is_allowed_check_command("git status"));
+        assert!(!is_allowed_check_command("cargo test && rm -rf /"));
+        assert!(!is_allowed_check_command("rm -rf ."));
+        assert!(!is_allowed_check_command("cargo test; echo pwned"));
+        assert!(!is_allowed_check_command(""));
+    }
+
+    #[test]
+    fn enriches_prompt_with_active_selection_context() {
+        let mut cfg = AgentRunConfig::new("mock");
+        cfg.active_context = Some(ActiveFileContext {
+            path: "src/lib.rs".into(),
+            selected_text: Some("let x = 1;".into()),
+            start_line: Some(10),
+            end_line: Some(12),
+        });
+        let enriched = format_user_prompt_with_context(Path::new("."), "Refactor x", &cfg);
+        assert!(enriched.contains("Active editor file: `src/lib.rs` (lines 10-12)"));
+        assert!(enriched.contains("let x = 1;"));
+        assert!(enriched.contains("Refactor x"));
+    }
+
+    #[test]
     fn parses_fenced_tool_call_json() {
         let reply = "Let me inspect Cargo.toml.\n```tool\n{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}\n```";
         let call = parse_tool_call(reply).expect("tool call parsed");
@@ -524,7 +717,6 @@ mod tests {
 
         let index = WorkspaceIndex::build(&root).unwrap();
         let ctx = WorkspaceContext::load(&root).unwrap();
-        // Verify inbuilt Karpathy rule is always injected into system prompt.
         let sys_prompt = build_react_system_prompt(&ctx);
         assert!(sys_prompt.contains("Karpathy Coding Discipline"));
 
@@ -569,7 +761,6 @@ mod tests {
         assert!(saw_edit_event);
         assert!(saw_final_event);
 
-        // Dry-run by default: original file must remain untouched on disk.
         let on_disk = fs::read_to_string(root.join("src/main.rs")).unwrap();
         assert!(on_disk.contains("v1"));
 

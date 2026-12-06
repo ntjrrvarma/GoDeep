@@ -453,6 +453,25 @@ pub fn parse_gemini_sse_data(data: &str) -> Result<Option<StreamChunk>, LlmError
     }))
 }
 
+/// Parse Ollama `/api/tags` JSON response into sorted local model names.
+pub fn parse_ollama_tags(body: &str) -> Result<Vec<String>, LlmError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|e| LlmError::Parse(format!("invalid Ollama /api/tags JSON: {e}")))?;
+
+    let mut models: Vec<String> = value
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +630,12 @@ mod tests {
                 completion_tokens: 5,
             })
         );
+    }
+
+    #[test]
+    fn parses_ollama_tags_response() {
+        let body = r#"{"models":[{"name":"qwen2.5-coder:7b"},{"name":"llama3.2:3b"},{"name":"qwen2.5-coder:7b"}]}"#;
+        let models = parse_ollama_tags(body).expect("valid tags");
+        assert_eq!(models, vec!["llama3.2:3b", "qwen2.5-coder:7b"]);
     }
 }

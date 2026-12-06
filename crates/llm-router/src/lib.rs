@@ -16,7 +16,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 pub use types::{
     ChatRequest, LlmError, Message, ProviderConfig, ProviderKind, Role, StreamChunk, TokenUsage,
 };
-pub use wire::{build_request, parse_stream_line, LineFramer, PreparedRequest};
+pub use wire::{build_request, parse_ollama_tags, parse_stream_line, LineFramer, PreparedRequest};
 
 /// Boxed async stream of incremental LLM token chunks.
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + Send>>;
@@ -64,6 +64,26 @@ impl LlmRouter {
 
     pub fn provider_kind(&self) -> ProviderKind {
         self.config.kind()
+    }
+
+    /// Query a local Ollama server's `/api/tags` endpoint to list installed models.
+    pub async fn list_ollama_models(base_url: &str) -> Result<Vec<String>, LlmError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+        let resp = client.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let body = resp.text().await?;
+        wire::parse_ollama_tags(&body)
     }
 
     /// Initiate a streaming chat completion request.

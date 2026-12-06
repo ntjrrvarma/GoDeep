@@ -1,23 +1,20 @@
-//! Thin presentation & portable Portal IDE shell for GoDeep.
+//! Native GPU-accelerated desktop shell for GoDeep (`eframe` / `egui`).
 //!
-//! All business logic lives inside headless workspace crates so this shell stays
-//! thin, fast to compile, and portable across macOS and Windows.
-//!
-//! - **Phase 2 (Current):** Embedded local Portal IDE (`portal` module), OS boundary
-//!   (`platform` module), and ACP-style CLI.
-//! - **Phase 3 (Next):** Native GPU shell (`gpui-ce`, `gpui-component`, `portable-pty`)
-//!   wired onto the exact same headless crates and `event-bus`.
+//! All business logic lives inside headless workspace crates so this UI shell
+//! stays thin, fast to compile, and native across macOS and Windows.
 
+pub mod app;
+pub mod config;
 pub mod platform;
-pub mod portal;
+pub mod syntax;
 
-/// Top-level panels hosted by the GoDeep workbench (Portal + future GPUI shell).
+/// Top-level panels hosted by the GoDeep native desktop workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkbenchPanel {
     FileTree,
     EditorTabs,
     FuzzyFinder,
-    TerminalPty,
+    Terminal,
     InlineDiffPreview,
     AgentComposer,
 }
@@ -34,7 +31,7 @@ impl WorkbenchShell {
             active_panels: vec![
                 WorkbenchPanel::FileTree,
                 WorkbenchPanel::EditorTabs,
-                WorkbenchPanel::TerminalPty,
+                WorkbenchPanel::Terminal,
                 WorkbenchPanel::AgentComposer,
             ],
         }

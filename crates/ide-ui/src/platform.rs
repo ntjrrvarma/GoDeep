@@ -1,15 +1,13 @@
 //! Isolated OS-specific boundary for GoDeep (Rule #2).
 //!
 //! All core crates stay 100% OS-agnostic; only this tiny module handles
-//! macOS / Windows / Linux shell defaults, shortcut labels, portable state
-//! directories, and native browser launching.
+//! macOS / Windows / Linux shell defaults, shortcut labels, and workspace state paths.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-/// Host platform metadata exposed to the Portal UI and future GPUI shell.
+/// Host platform metadata exposed to the native GPU IDE shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformInfo {
     pub os: String,
@@ -80,37 +78,9 @@ pub fn shell_command(command: &str) -> (String, Vec<String>) {
     }
 }
 
-/// Return the portable `.godeep` state directory inside a workspace root.
-pub fn portable_state_dir(workspace_root: &Path) -> PathBuf {
+/// Return the `.godeep` workspace state directory inside a workspace root.
+pub fn workspace_state_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".godeep")
-}
-
-/// Launch `url` in the user's default system browser without blocking.
-pub fn open_in_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
-    };
-
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch browser for {url}: {e}"))
 }
 
 #[cfg(test)]
@@ -130,8 +100,8 @@ mod tests {
     }
 
     #[test]
-    fn resolves_portable_state_dir() {
-        let dir = portable_state_dir(Path::new("my-workspace"));
+    fn resolves_workspace_state_dir() {
+        let dir = workspace_state_dir(Path::new("my-workspace"));
         assert_eq!(dir, PathBuf::from("my-workspace").join(".godeep"));
     }
 }
