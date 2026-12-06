@@ -14,3 +14,8 @@
 # OS metadata (macOS / Windows)
 .DS_Store
 Thumbs.db
+
+# Downloaded local release binaries & archives
+/V1/
+/godeep-*.zip
+/godeep-*.tar.gz
