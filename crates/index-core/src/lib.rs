@@ -168,6 +168,7 @@ impl WorkspaceIndex {
 
         let walker = WalkBuilder::new(&self.root)
             .hidden(false)
+            .require_git(false)
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)

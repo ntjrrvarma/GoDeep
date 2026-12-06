@@ -78,6 +78,8 @@ godeep --help
 ```
 
 ### Desktop Shortcuts
+- **Run active file (auto-saves & opens Terminal):** `F5`
+- **New file:** `Cmd+N` (macOS) · `Ctrl+N` (Windows/Linux)
 - **Save active file (auto-creates Undo checkpoint):** `Cmd+S` (macOS) · `Ctrl+S` (Windows/Linux)
 - **Inline Edit:** `Cmd+I` (macOS) · `Ctrl+I` (Windows/Linux)
 - **Toggle Integrated Terminal:** ``Cmd+` `` (macOS) · ``Ctrl+` `` (Windows/Linux)

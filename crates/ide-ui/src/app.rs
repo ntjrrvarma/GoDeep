@@ -80,6 +80,12 @@ enum DiffDecision {
     Rejected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateTarget {
+    File,
+    Folder,
+}
+
 enum UiMessage {
     Agent(AgentEvent),
     AgentFinished { auto_applied: bool },
@@ -89,6 +95,7 @@ enum UiMessage {
         branch: String,
         changed: Vec<GitChangedFile>,
     },
+    PickedDirectory(PathBuf),
     TerminalDone {
         stdout: String,
         stderr: String,
@@ -131,6 +138,8 @@ pub struct GoDeepApp {
     // Sidebar
     sidebar_tab: SidebarTab,
     file_filter: String,
+    create_target: Option<CreateTarget>,
+    create_path_input: String,
     git_is_repo: bool,
     git_branch: String,
     git_changed: Vec<GitChangedFile>,
@@ -204,6 +213,8 @@ impl GoDeepApp {
             status_banner: "Ready".to_string(),
             sidebar_tab: SidebarTab::Files,
             file_filter: String::new(),
+            create_target: None,
+            create_path_input: String::new(),
             git_is_repo: false,
             git_branch: String::new(),
             git_changed: Vec::new(),
@@ -482,6 +493,13 @@ impl GoDeepApp {
             return;
         }
         self.terminal_input.clear();
+        self.execute_shell_command_async(cmd, ctx);
+    }
+
+    fn execute_shell_command_async(&mut self, cmd: String, ctx: egui::Context) {
+        if cmd.trim().is_empty() || self.terminal_running {
+            return;
+        }
         self.terminal_running = true;
         self.terminal_output.push_str(&format!("\n$ {cmd}\n"));
 
@@ -517,6 +535,83 @@ impl GoDeepApp {
             }
             ctx.request_repaint();
         });
+    }
+
+    fn browse_workspace_async(&self, ctx: egui::Context) {
+        let tx = self.tx.clone();
+        let start = self.root.clone();
+        self.rt.spawn(async move {
+            if let Ok(Some(picked)) = platform::pick_directory_dialog(&start).await {
+                let _ = tx.send(UiMessage::PickedDirectory(picked));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn create_workspace_entry(&mut self, target: CreateTarget, rel_path: &str, ctx: &egui::Context) {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let full = match resolve_safe_path(&self.root, trimmed) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = format!("Invalid path: {err}");
+                return;
+            }
+        };
+
+        match target {
+            CreateTarget::Folder => {
+                if let Err(err) = fs::create_dir_all(&full) {
+                    self.status_banner = format!("Create folder failed: {err}");
+                    return;
+                }
+                self.reindex_workspace(ctx);
+                self.status_banner = format!("Created folder {trimmed}");
+            }
+            CreateTarget::File => {
+                if let Some(parent) = full.parent() {
+                    if let Err(err) = fs::create_dir_all(parent) {
+                        self.status_banner = format!("Create parent folder failed: {err}");
+                        return;
+                    }
+                }
+                if !full.exists() {
+                    if let Err(err) = fs::write(&full, "") {
+                        self.status_banner = format!("Create file failed: {err}");
+                        return;
+                    }
+                }
+                self.reindex_workspace(ctx);
+                self.open_file(&trimmed.replace('\\', "/"));
+                self.status_banner = format!("Created {trimmed}");
+            }
+        }
+    }
+
+    fn run_active_file(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let path = tab.path.clone();
+        if tab.is_dirty() {
+            self.save_active_tab(ctx);
+        }
+        match platform::run_command_for_file(&path, &self.root) {
+            Some(cmd) => {
+                self.show_terminal = true;
+                self.status_banner = format!("Running {path}...");
+                self.execute_shell_command_async(cmd, ctx.clone());
+            }
+            None => {
+                self.show_terminal = true;
+                self.status_banner = format!("No default runner for {path} — run manually in Terminal");
+            }
+        }
     }
 
     fn start_agent_turn(&mut self, prompt: String, ctx: egui::Context) {
@@ -683,6 +778,9 @@ impl GoDeepApp {
                     self.git_branch = branch;
                     self.git_changed = changed;
                 }
+                UiMessage::PickedDirectory(path) => {
+                    self.switch_workspace(path, ctx);
+                }
                 UiMessage::TerminalDone {
                     stdout,
                     stderr,
@@ -705,7 +803,9 @@ impl GoDeepApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let inline_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I));
+        let new_file_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
         let term_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Backtick));
+        let run_pressed = ctx.input(|i| i.key_pressed(egui::Key::F5));
 
         if save_pressed {
             self.save_active_tab(ctx);
@@ -713,8 +813,15 @@ impl GoDeepApp {
         if inline_pressed && self.active_tab.is_some() {
             self.show_inline_bar = !self.show_inline_bar;
         }
+        if new_file_pressed {
+            self.sidebar_tab = SidebarTab::Files;
+            self.create_target = Some(CreateTarget::File);
+        }
         if term_pressed {
             self.show_terminal = !self.show_terminal;
+        }
+        if run_pressed && self.active_tab.is_some() {
+            self.run_active_file(ctx);
         }
     }
 }
@@ -742,6 +849,14 @@ impl eframe::App for GoDeepApp {
                     {
                         let p = PathBuf::from(self.root_input.trim());
                         self.switch_workspace(p, ctx);
+                    }
+
+                    if ui
+                        .button("Browse...")
+                        .on_hover_text("Open folder using native OS directory picker")
+                        .clicked()
+                    {
+                        self.browse_workspace_async(ctx.clone());
                     }
 
                     if ui.button("Reindex").clicked() {
@@ -840,6 +955,52 @@ impl eframe::App for GoDeepApp {
 
                 match self.sidebar_tab {
                     SidebarTab::Files => {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(RichText::new("+ File").color(GREEN).strong())
+                                .on_hover_text(format!("Create a new file ({}+N)", self.platform.primary_modifier))
+                                .clicked()
+                            {
+                                self.create_target = Some(CreateTarget::File);
+                            }
+                            if ui
+                                .small_button("+ Folder")
+                                .on_hover_text("Create a new folder")
+                                .clicked()
+                            {
+                                self.create_target = Some(CreateTarget::Folder);
+                            }
+                        });
+
+                        if let Some(target) = self.create_target {
+                            ui.add_space(4.0);
+                            let hint = match target {
+                                CreateTarget::File => "New file (e.g. main.py or src/app.rs)...",
+                                CreateTarget::Folder => "New folder (e.g. src/utils)...",
+                            };
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.create_path_input)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(hint),
+                            );
+                            ui.horizontal(|ui| {
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.small_button(RichText::new("Create").color(GREEN)).clicked()
+                                    || enter
+                                {
+                                    let rel = std::mem::take(&mut self.create_path_input);
+                                    self.create_target = None;
+                                    self.create_workspace_entry(target, &rel, ctx);
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.create_path_input.clear();
+                                    self.create_target = None;
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
                         ui.add(
                             egui::TextEdit::singleline(&mut self.file_filter)
                                 .desired_width(f32::INFINITY)
@@ -1499,6 +1660,16 @@ impl eframe::App for GoDeepApp {
                         {
                             self.show_inline_bar = !self.show_inline_bar;
                         }
+                        if ui
+                            .add_enabled(
+                                has_tab && !self.terminal_running,
+                                egui::Button::new(RichText::new("▶ Run (F5)").color(GREEN).strong()),
+                            )
+                            .on_hover_text("Save & run active file in the integrated terminal")
+                            .clicked()
+                        {
+                            self.run_active_file(ctx);
+                        }
                     });
                 });
 
@@ -1565,6 +1736,7 @@ impl eframe::App for GoDeepApp {
                                 ui.fonts(|f| f.layout_job(job))
                             };
 
+                        let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
                         egui::ScrollArea::both()
                             .id_salt("code_editor_scroll")
                             .show(ui, |ui| {
@@ -1572,7 +1744,7 @@ impl eframe::App for GoDeepApp {
                                     egui::TextEdit::multiline(&mut tab.content)
                                         .code_editor()
                                         .desired_width(f32::INFINITY)
-                                        .desired_rows(36)
+                                        .desired_rows(min_rows)
                                         .layouter(&mut layouter),
                                 );
                             });
