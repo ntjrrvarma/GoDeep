@@ -1,5 +1,6 @@
-//! Multi-turn ReAct agent loop with sandboxed workspace tools, skill-loader
-//! system prompt injection, and safe unified diff proposals.
+//! Multi-turn ReAct agent loop with sandboxed workspace tools, inbuilt Karpathy
+//! discipline + skill-loader prompt injection, live token streaming, and 1-click
+//! unified diff proposals.
 
 use std::fs;
 use std::future::Future;
@@ -13,6 +14,7 @@ use godeep_llm_router::{ChatRequest, LlmError, LlmRouter, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 use crate::skill_loader::WorkspaceContext;
 
@@ -35,6 +37,27 @@ pub struct ToolCall {
     pub args: Value,
 }
 
+/// Unified diff paired with the exact proposed file content for 1-click Apply/Reject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedEdit {
+    pub diff: FileDiff,
+    pub proposed_content: String,
+    pub applied: bool,
+}
+
+/// Live streaming event emitted during a ReAct agent turn (consumed by Portal SSE & CLI).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Status { message: String },
+    Token { delta: String },
+    ToolCall { call: ToolCall },
+    ToolObservation { tool: String, output: String },
+    ProposedEdit { edit: ProposedEdit },
+    FinalAnswer { content: String },
+    Error { message: String },
+}
+
 /// Trace of a single ReAct step (thought -> tool call -> observation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStep {
@@ -49,6 +72,7 @@ pub struct AgentTurnResult {
     pub final_answer: String,
     pub steps: Vec<AgentStep>,
     pub proposed_diffs: Vec<FileDiff>,
+    pub proposed_edits: Vec<ProposedEdit>,
 }
 
 /// Configuration for an agent execution turn.
@@ -77,6 +101,25 @@ pub trait ChatBackend: Send + Sync {
         &self,
         request: ChatRequest,
     ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + '_>>;
+
+    /// Stream tokens to `tx` when available; defaults to emitting the full response at once.
+    fn complete_streaming<'a>(
+        &'a self,
+        request: ChatRequest,
+        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let full = self.complete(request).await?;
+            if let Some(sender) = tx {
+                if !full.is_empty() {
+                    let _ = sender.send(AgentEvent::Token {
+                        delta: full.clone(),
+                    });
+                }
+            }
+            Ok(full)
+        })
+    }
 }
 
 impl ChatBackend for LlmRouter {
@@ -84,12 +127,27 @@ impl ChatBackend for LlmRouter {
         &self,
         request: ChatRequest,
     ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + '_>> {
+        self.complete_streaming(request, None)
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        request: ChatRequest,
+        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + 'a>> {
         Box::pin(async move {
             let mut stream = self.stream_chat(request).await?;
             let mut full = String::new();
             while let Some(item) = stream.next().await {
                 let chunk = item?;
-                full.push_str(&chunk.delta);
+                if !chunk.delta.is_empty() {
+                    if let Some(sender) = &tx {
+                        let _ = sender.send(AgentEvent::Token {
+                            delta: chunk.delta.clone(),
+                        });
+                    }
+                    full.push_str(&chunk.delta);
+                }
             }
             Ok(full)
         })
@@ -133,7 +191,7 @@ pub fn execute_tool(
     index: &WorkspaceIndex,
     call: &ToolCall,
     auto_apply_edits: bool,
-) -> Result<(String, Option<FileDiff>), AgentError> {
+) -> Result<(String, Option<ProposedEdit>), AgentError> {
     match call.name.as_str() {
         "list_files" => {
             let limit = call
@@ -243,20 +301,26 @@ pub fn execute_tool(
             let status = if auto_apply_edits {
                 "Applied edit"
             } else {
-                "Proposed diff (preview only)"
+                "Proposed diff (awaiting 1-click Apply)"
             };
             let obs = format!(
                 "{status} for `{rel}` (+{} / -{} lines):\n{}",
                 diff.insertions, diff.deletions, diff.unified
             );
-            Ok((obs, Some(diff)))
+            let proposed = ProposedEdit {
+                diff,
+                proposed_content: new_content.to_string(),
+                applied: auto_apply_edits,
+            };
+            Ok((obs, Some(proposed)))
         }
 
         unknown => Err(AgentError::Tool(format!("unknown tool `{unknown}`"))),
     }
 }
 
-/// Build the ReAct system prompt combining workspace skills/playbook and tool schema.
+/// Build the ReAct system prompt combining inbuilt Karpathy rules, workspace
+/// skills/playbook, and the structured tool schema.
 pub fn build_react_system_prompt(context: &WorkspaceContext) -> String {
     let mut prompt = String::from(
         "You are GoDeep, a fast native Rust AI coding agent.\n\
@@ -281,7 +345,7 @@ pub fn build_react_system_prompt(context: &WorkspaceContext) -> String {
     prompt
 }
 
-/// Run a multi-turn ReAct agent loop against a workspace using any [`ChatBackend`].
+/// Run a multi-turn ReAct agent loop without live streaming events.
 pub async fn run_react_turn<B: ChatBackend>(
     backend: &B,
     root: &Path,
@@ -290,29 +354,68 @@ pub async fn run_react_turn<B: ChatBackend>(
     user_prompt: &str,
     config: &AgentRunConfig,
 ) -> Result<AgentTurnResult, AgentError> {
+    run_react_turn_with_events(backend, root, index, context, user_prompt, config, None).await
+}
+
+/// Run a multi-turn ReAct agent loop, emitting live [`AgentEvent`]s to `tx`.
+pub async fn run_react_turn_with_events<B: ChatBackend>(
+    backend: &B,
+    root: &Path,
+    index: &WorkspaceIndex,
+    context: &WorkspaceContext,
+    user_prompt: &str,
+    config: &AgentRunConfig,
+    tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+) -> Result<AgentTurnResult, AgentError> {
     let mut messages = vec![
         Message::system(build_react_system_prompt(context)),
         Message::user(user_prompt),
     ];
 
+    let max_steps = config.max_steps.max(1);
     let mut steps = Vec::new();
     let mut proposed_diffs = Vec::new();
+    let mut proposed_edits = Vec::new();
 
-    for _ in 0..config.max_steps.max(1) {
+    for step_idx in 0..max_steps {
+        if let Some(sender) = &tx {
+            let _ = sender.send(AgentEvent::Status {
+                message: format!("Step {}/{} — generating...", step_idx + 1, max_steps),
+            });
+        }
+
         let mut req = ChatRequest::new(config.model.clone(), messages.clone());
         if let Some(temp) = config.temperature {
             req = req.with_temperature(temp);
         }
 
-        let response = backend.complete(req).await?;
+        let response = backend.complete_streaming(req, tx.clone()).await?;
         if let Some(call) = parse_tool_call(&response) {
-            let (obs, maybe_diff) = match execute_tool(root, index, &call, config.auto_apply_edits) {
+            if let Some(sender) = &tx {
+                let _ = sender.send(AgentEvent::ToolCall { call: call.clone() });
+            }
+
+            let (obs, maybe_edit) = match execute_tool(root, index, &call, config.auto_apply_edits)
+            {
                 Ok(res) => res,
                 Err(err) => (format!("Tool error: {err}"), None),
             };
-            if let Some(diff) = maybe_diff {
-                proposed_diffs.push(diff);
+
+            if let Some(sender) = &tx {
+                let _ = sender.send(AgentEvent::ToolObservation {
+                    tool: call.name.clone(),
+                    output: obs.clone(),
+                });
             }
+
+            if let Some(edit) = maybe_edit {
+                if let Some(sender) = &tx {
+                    let _ = sender.send(AgentEvent::ProposedEdit { edit: edit.clone() });
+                }
+                proposed_diffs.push(edit.diff.clone());
+                proposed_edits.push(edit);
+            }
+
             messages.push(Message::assistant(response.clone()));
             messages.push(Message::user(format!("Tool observation:\n{obs}")));
             steps.push(AgentStep {
@@ -321,6 +424,11 @@ pub async fn run_react_turn<B: ChatBackend>(
                 observation: Some(obs),
             });
         } else {
+            if let Some(sender) = &tx {
+                let _ = sender.send(AgentEvent::FinalAnswer {
+                    content: response.clone(),
+                });
+            }
             steps.push(AgentStep {
                 response: response.clone(),
                 tool_call: None,
@@ -330,6 +438,7 @@ pub async fn run_react_turn<B: ChatBackend>(
                 final_answer: response,
                 steps,
                 proposed_diffs,
+                proposed_edits,
             });
         }
     }
@@ -339,10 +448,17 @@ pub async fn run_react_turn<B: ChatBackend>(
         .map(|s| s.response.clone())
         .unwrap_or_else(|| "Reached maximum agent steps.".into());
 
+    if let Some(sender) = &tx {
+        let _ = sender.send(AgentEvent::FinalAnswer {
+            content: final_answer.clone(),
+        });
+    }
+
     Ok(AgentTurnResult {
         final_answer,
         steps,
         proposed_diffs,
+        proposed_edits,
     })
 }
 
@@ -399,7 +515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_multi_step_react_loop_and_generates_diff_preview() {
+    async fn runs_multi_step_react_loop_streaming_events_and_proposed_edit() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -410,6 +526,9 @@ mod tests {
 
         let index = WorkspaceIndex::build(&root).unwrap();
         let ctx = WorkspaceContext::load(&root).unwrap();
+        // Verify inbuilt Karpathy rule is always injected into system prompt.
+        let sys_prompt = build_react_system_prompt(&ctx);
+        assert!(sys_prompt.contains("Karpathy Coding Discipline"));
 
         let backend = MockBackend::new(vec![
             "Searching for main.\n```tool\n{\"name\":\"search_code\",\"args\":{\"query\":\"println\"}}\n```",
@@ -417,25 +536,41 @@ mod tests {
             "Prepared a 1-line diff upgrading v1 to v2.",
         ]);
 
-        let result = run_react_turn(
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = run_react_turn_with_events(
             &backend,
             &root,
             &index,
             &ctx,
             "Upgrade greeting to v2",
             &AgentRunConfig::new("mock-model"),
+            Some(tx),
         )
         .await
         .expect("react turn succeeds");
 
         assert_eq!(result.steps.len(), 3);
         assert_eq!(result.proposed_diffs.len(), 1);
-        assert_eq!(result.proposed_diffs[0].insertions, 1);
-        assert_eq!(result.proposed_diffs[0].deletions, 1);
+        assert_eq!(result.proposed_edits.len(), 1);
+        assert!(!result.proposed_edits[0].applied);
+        assert!(result.proposed_edits[0].proposed_content.contains("v2"));
         assert_eq!(
             result.final_answer,
             "Prepared a 1-line diff upgrading v1 to v2."
         );
+
+        let mut saw_edit_event = false;
+        let mut saw_final_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::ProposedEdit { .. } => saw_edit_event = true,
+                AgentEvent::FinalAnswer { .. } => saw_final_event = true,
+                _ => {}
+            }
+        }
+        assert!(saw_edit_event);
+        assert!(saw_final_event);
+
         // Dry-run by default: original file must remain untouched on disk.
         let on_disk = fs::read_to_string(root.join("src/main.rs")).unwrap();
         assert!(on_disk.contains("v1"));

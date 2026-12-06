@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use godeep_agent_core::{run_react_turn, AgentRunConfig, WorkspaceContext};
+use godeep_ide_ui::platform;
 use godeep_ide_ui::portal::{resolve_provider_config, serve_portal};
 use godeep_ide_ui::WorkbenchShell;
 use godeep_index_core::{CodebaseIndexer, WorkspaceIndex};
@@ -30,11 +31,16 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
     match cmd {
         "status" => {
             let shell = WorkbenchShell::default_layout();
+            let plat = platform::detect_platform();
             let index = WorkspaceIndex::build(&dir).map_err(|e| e.to_string())?;
             let ctx = WorkspaceContext::load(&dir).map_err(|e| e.to_string())?;
 
-            println!("GoDeep Portable IDE (macOS & Windows)");
+            println!("GoDeep Portable IDE ({}/{})", plat.os, plat.arch);
             println!("Workspace: {}", dir.display());
+            println!(
+                "Platform: shell={}, shortcut={}",
+                plat.default_shell, plat.primary_modifier
+            );
             println!("Panels: {:?}", shell.active_panels);
             println!(
                 "Index: {} file(s), {} symbol(s), blake3={}",
@@ -42,6 +48,8 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
                 index.symbol_count(),
                 &index.root_hash().to_hex()[..16]
             );
+            let rule_names: Vec<&str> = ctx.rules.iter().map(|r| r.name.as_str()).collect();
+            println!("Active rules: {} ({})", ctx.rules.len(), rule_names.join(", "));
             println!("Skills loaded: {}", ctx.skills.len());
             if let Some(playbook) = &ctx.playbook {
                 println!(
@@ -50,7 +58,7 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
                     playbook.repo_references.len()
                 );
             }
-            println!("\nRun `godeep portal` to launch the local browser-based Portal IDE.");
+            println!("\nRun `godeep portal --open` to launch the local Portal IDE.");
             Ok(())
         }
 
@@ -58,7 +66,8 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
             let port = parse_flag(args, "--port")
                 .and_then(|p| p.parse::<u16>().ok())
                 .unwrap_or(7700);
-            serve_portal(dir, port).await
+            let open_browser = args.iter().any(|a| a == "--open");
+            serve_portal(dir, port, open_browser).await
         }
 
         "index" => {
@@ -113,7 +122,13 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
                 }
             }
             for diff in &result.proposed_diffs {
-                println!("\n--- Diff: {} (+{}/-{}) ---\n{}", diff.path.display(), diff.insertions, diff.deletions, diff.unified);
+                println!(
+                    "\n--- Diff: {} (+{}/-{}) ---\n{}",
+                    diff.path.display(),
+                    diff.insertions,
+                    diff.deletions,
+                    diff.unified
+                );
             }
             println!("\n{}", result.final_answer);
             Ok(())
@@ -124,7 +139,7 @@ async fn run_command(cmd: &str, args: &[String]) -> Result<(), String> {
                 "GoDeep — Portable Pure-Rust AI IDE (macOS & Windows)\n\n\
                  USAGE:\n  \
                    godeep status [--dir <path>]\n  \
-                   godeep portal [--port 7700] [--dir <path>]\n  \
+                   godeep portal [--port 7700] [--dir <path>] [--open]\n  \
                    godeep index [--dir <path>]\n  \
                    godeep search <query> [--dir <path>]\n  \
                    godeep ask \"<prompt>\" [--provider ollama|openai|anthropic|gemini] [--model <name>] [--apply]\n"

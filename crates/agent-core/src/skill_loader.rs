@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::rules::{load_rules, RuleDoc};
+
 /// Errors raised while reading or parsing workspace skills and playbooks.
 #[derive(Debug, Error)]
 pub enum SkillLoadError {
@@ -53,15 +55,18 @@ pub struct PlaybookDoc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceContext {
     pub root: PathBuf,
+    pub rules: Vec<RuleDoc>,
     pub agents_md: Option<String>,
     pub playbook: Option<PlaybookDoc>,
     pub skills: Vec<SkillDoc>,
 }
 
 impl WorkspaceContext {
-    /// Discover and parse `AGENTS.md`, `AI_ECOSYSTEM_PLAYBOOK.md`, and
-    /// `.agents/skills/*/SKILL.md` under `root`.
+    /// Discover and parse inbuilt Karpathy rules, `.agents/rules/*.md`, `AGENTS.md`,
+    /// `AI_ECOSYSTEM_PLAYBOOK.md`, and `.agents/skills/*/SKILL.md` under `root`.
     pub fn load(root: &Path) -> Result<Self, SkillLoadError> {
+        let rules = load_rules(root)?;
+
         let agents_path = root.join("AGENTS.md");
         let agents_md = if agents_path.is_file() {
             Some(read_to_string(&agents_path)?)
@@ -81,15 +86,24 @@ impl WorkspaceContext {
 
         Ok(Self {
             root: root.to_path_buf(),
+            rules,
             agents_md,
             playbook,
             skills,
         })
     }
 
-    /// Render a concise system prompt combining workspace instructions and available skills.
+    /// Render a concise system prompt combining inbuilt Karpathy rules,
+    /// workspace instructions, and available skills.
     pub fn render_system_prompt(&self) -> String {
         let mut out = String::new();
+
+        if !self.rules.is_empty() {
+            for rule in &self.rules {
+                out.push_str(rule.content.trim());
+                out.push_str("\n\n");
+            }
+        }
 
         if let Some(agents) = &self.agents_md {
             out.push_str("# Workspace Instructions (AGENTS.md)\n");
@@ -482,6 +496,7 @@ Keep UI thin.
         );
 
         let prompt = ctx.render_system_prompt();
+        assert!(prompt.contains("Think Before Coding"));
         assert!(prompt.contains("Always keep crates decoupled."));
         assert!(prompt.contains("**a-skill**"));
         assert!(prompt.contains("1 curated repos"));

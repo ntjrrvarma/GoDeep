@@ -20,13 +20,13 @@ All business logic lives inside headless crates so `crates/ide-ui` remains thin 
 
 ## Using the Portable Portal IDE (macOS & Windows)
 
-GoDeep compiles to a **single portable binary** (`godeep` on macOS, `godeep.exe` on Windows) with the Portal IDE embedded directly inside the executable:
+GoDeep compiles to a **single portable binary** (`godeep` on macOS, `godeep.exe` on Windows) with the Portal IDE and inbuilt **Andrej Karpathy Coding Discipline** rules embedded directly inside the executable:
 
 ```bash
-# Launch the local Portal IDE in your browser (http://127.0.0.1:7700)
-cargo run -p godeep-ide-ui -- portal --port 7700
+# Launch the local Portal IDE and auto-open your browser (http://127.0.0.1:7700)
+cargo run -p godeep-ide-ui -- portal --port 7700 --open
 
-# Inspect workspace Merkle hash, files, symbols, and loaded skills
+# Inspect workspace Merkle hash, platform shell, active rules, files, symbols, and skills
 cargo run -p godeep-ide-ui -- status
 
 # Run fast lexical search across your workspace
@@ -35,6 +35,12 @@ cargo run -p godeep-ide-ui -- search "LlmRouter"
 # Run a headless ReAct agent turn (Ollama local or BYOK)
 cargo run -p godeep-ide-ui -- ask "Summarize the workspace crates" --provider ollama --model qwen2.5-coder:7b
 ```
+
+**Included in the Portable Portal IDE:**
+- **Multi-Tab Editor:** Open multiple files with dirty indicators, line-number gutter, and `Cmd+S` (macOS) / `Ctrl+S` (Windows).
+- **Integrated Terminal (`Cmd/Ctrl+\``):** Runs commands natively in PowerShell (Windows) or Zsh (macOS) via `crates/ide-ui/src/platform.rs`.
+- **Live Streaming Agent Composer (SSE):** Streams tokens, tool calls, and color-coded unified diffs with **1-click Apply / Reject** buttons.
+- **Inbuilt Karpathy Rules:** Always enforces *Think Before Coding, Simplicity First, Surgical Changes, and Goal-Driven Execution* (plus any `.agents/rules/*.md` files), inspectable from the top header badge.
 
 ### Future-Proof Hook Crates
 | Crate | Purpose |

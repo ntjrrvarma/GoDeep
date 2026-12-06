@@ -9,7 +9,9 @@ name = "godeep"
 path = "src/main.rs"
 
 [dependencies]
+async-stream = { workspace = true }
 axum = { workspace = true }
+futures-core = { workspace = true }
 godeep-agent-core = { workspace = true }
 godeep-editor-core = { workspace = true }
 godeep-event-bus = { workspace = true }
