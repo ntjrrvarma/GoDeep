@@ -55,7 +55,17 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/godeep" dist/
-          cp LICENSE NOTICE README.md dist/
+          cp LICENSE NOTICE dist/
+          cp docs/RELEASE_README.md dist/README.md
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Build Metadata"
+            echo "- **Ref:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Target:** \`${{ matrix.target }}\`"
+          } >> dist/README.md
           tar -czf "godeep-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package portable archive (Windows)
@@ -64,7 +74,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/godeep.exe" dist/
-          Copy-Item LICENSE, NOTICE, README.md dist/
+          Copy-Item LICENSE, NOTICE dist/
+          Copy-Item docs/RELEASE_README.md dist/README.md
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $lines = @(
+            "",
+            "---",
+            "",
+            "## Build Metadata",
+            "- **Ref:** ``$env:GITHUB_REF_NAME``",
+            "- **Commit:** ``$shortSha``",
+            "- **Target:** ``${{ matrix.target }}``"
+          )
+          Add-Content -Path dist/README.md -Value $lines -Encoding UTF8
           Compress-Archive -Path dist/* -DestinationPath "godeep-${{ matrix.target }}.zip"
 
       - name: Upload portable artifact
