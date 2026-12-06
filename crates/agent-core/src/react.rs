@@ -110,12 +110,10 @@ pub trait ChatBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + 'a>> {
         Box::pin(async move {
             let full = self.complete(request).await?;
-            if let Some(sender) = tx {
-                if !full.is_empty() {
-                    let _ = sender.send(AgentEvent::Token {
-                        delta: full.clone(),
-                    });
-                }
+            if let Some(sender) = tx.filter(|_| !full.is_empty()) {
+                let _ = sender.send(AgentEvent::Token {
+                    delta: full.clone(),
+                });
             }
             Ok(full)
         })

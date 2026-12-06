@@ -98,11 +98,9 @@ impl WorkspaceContext {
     pub fn render_system_prompt(&self) -> String {
         let mut out = String::new();
 
-        if !self.rules.is_empty() {
-            for rule in &self.rules {
-                out.push_str(rule.content.trim());
-                out.push_str("\n\n");
-            }
+        for rule in &self.rules {
+            out.push_str(rule.content.trim());
+            out.push_str("\n\n");
         }
 
         if let Some(agents) = &self.agents_md {
@@ -375,7 +373,7 @@ fn extract_github_repos(text: &str) -> Vec<String> {
         if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
             let clean_repo = repo
                 .trim_end_matches(".git")
-                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+                .trim_end_matches(['.', ',', ';', ':']);
             if !owner.is_empty() && !clean_repo.is_empty() {
                 repos.insert(format!("{owner}/{clean_repo}"));
             }
