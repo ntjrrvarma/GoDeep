@@ -56,7 +56,7 @@ impl StringBuffer {
 
     /// Apply multiple non-overlapping edits atomically (sorted reverse by start byte).
     pub fn apply_edits(&mut self, mut edits: Vec<TextEdit>) {
-        edits.sort_by(|a, b| b.start_byte.cmp(&a.start_byte));
+        edits.sort_by_key(|a| std::cmp::Reverse(a.start_byte));
         for edit in edits {
             self.apply_edit(edit);
         }

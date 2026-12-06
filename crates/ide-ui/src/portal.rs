@@ -167,8 +167,7 @@ async fn api_workspace(State(state): State<PortalState>) -> Json<WorkspaceSummar
     let playbook_repos = ctx
         .playbook
         .as_ref()
-        .map(|p| p.repo_references.len())
-        .unwrap_or(0);
+        .map_or(0, |p| p.repo_references.len());
 
     Json(WorkspaceSummary {
         root: state.root.display().to_string(),
