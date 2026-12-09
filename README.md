@@ -2,6 +2,18 @@
 
 A pure-Rust, GPU-accelerated native desktop AI IDE and organization-ready workspace licensed under **Apache-2.0**.
 
+👉 **[Download Latest Release (`v0.1.0`) — macOS `.dmg`, Windows `.exe`, Linux `.tar.gz` & Portable Binaries](https://github.com/ntjrrvarma/GoDeep/releases/latest)**
+
+![GoDeep Pure-Rust AI IDE — Self-hosting Rust code view, blake3 Merkle index, Ollama Agent Composer, and integrated terminal](./docs/screenshots/godeep-code-view.jpg)
+*GoDeep editing its own Rust workspace (`crates/event-bus/src/lib.rs`, 45 files / 305 symbols indexed via `blake3`) with live Ollama model discovery and integrated terminal execution.*
+
+<details>
+<summary>More screenshots: Python execution in integrated terminal</summary>
+
+![GoDeep Python execution in integrated terminal](./docs/screenshots/godeep-python-run.jpg)
+
+</details>
+
 ## Workspace Architecture
 
 All business logic lives inside headless crates so `crates/ide-ui` remains thin, fast to compile, and native on macOS, Windows, and Linux.
