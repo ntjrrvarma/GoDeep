@@ -16,7 +16,10 @@ use godeep_agent_core::{
     resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent, AgentRunConfig,
     CheckpointRecord, CheckpointStore, ProposedEdit, WorkspaceContext,
 };
-use godeep_comms_suite::{ChannelId, DormantCommsRuntime, MatrixRestClient};
+use godeep_comms_suite::{
+    format_inbox_item_for_agent, triage_priority, ChannelId, DormantCommsRuntime, InboxCategory,
+    InboxPriority, MatrixRestClient, WorkInboxItem, WorkInboxStore,
+};
 use godeep_editor_core::{
     compute_unified_diff, has_conflict_markers, parse_conflict_markers, resolve_all_conflicts,
     resolve_conflict, MergeChoice,
@@ -223,6 +226,12 @@ pub struct GoDeepApp {
     team_message_input: String,
     huddle_room_input: String,
 
+    // Actionable Work Inbox (v0.7)
+    work_inbox: WorkInboxStore,
+    show_inbox_modal: bool,
+    inbox_new_subject: String,
+    inbox_new_details: String,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -262,6 +271,7 @@ impl GoDeepApp {
         let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
         let mcp_status = mcp_registry.status_snapshot();
         let org_pack = OrgPackState::load(&root);
+        let work_inbox = WorkInboxStore::load(&root);
 
         let mut app = Self {
             rt,
@@ -329,6 +339,10 @@ impl GoDeepApp {
             active_channel: "#engineering".to_string(),
             team_message_input: String::new(),
             huddle_room_input: "godeep-huddle".to_string(),
+            work_inbox,
+            show_inbox_modal: false,
+            inbox_new_subject: String::new(),
+            inbox_new_details: String::new(),
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -383,6 +397,7 @@ impl GoDeepApp {
         self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root.clone()));
         self.mcp_status = self.mcp_registry.status_snapshot();
         self.org_pack = OrgPackState::load(&new_root);
+        self.work_inbox = WorkInboxStore::load(&new_root);
         self.oidc_preview_url = None;
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
@@ -1373,6 +1388,25 @@ impl eframe::App for GoDeepApp {
                             .clicked()
                         {
                             self.show_team_modal = !self.show_team_modal;
+                        }
+                        let inbox_unresolved = self.work_inbox.unresolved_count();
+                        let inbox_color = if self.work_inbox.urgent_unresolved_count() > 0 {
+                            RED
+                        } else if inbox_unresolved > 0 {
+                            AMBER
+                        } else {
+                            MUTED
+                        };
+                        if ui
+                            .selectable_label(
+                                self.show_inbox_modal,
+                                RichText::new(format!("Inbox ({inbox_unresolved})"))
+                                    .color(inbox_color),
+                            )
+                            .on_hover_text("Actionable Work Inbox — 1-click triage to GoDeep Agent")
+                            .clicked()
+                        {
+                            self.show_inbox_modal = !self.show_inbox_modal;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -3326,6 +3360,206 @@ impl eframe::App for GoDeepApp {
                     }
                 });
             self.show_team_modal = open;
+        }
+
+        if self.show_inbox_modal {
+            let mut open = self.show_inbox_modal;
+            let mut agent_prompt_to_run: Option<String> = None;
+            let mut toggle_resolve: Option<(String, bool)> = None;
+            let mut open_rel_path: Option<String> = None;
+            let mut seed_samples = false;
+            let mut add_manual_item = false;
+
+            egui::Window::new("Actionable Work Inbox (v0.7)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(640.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} unresolved ({} urgent)",
+                                self.work_inbox.unresolved_count(),
+                                self.work_inbox.urgent_unresolved_count()
+                            ))
+                            .strong()
+                            .color(if self.work_inbox.urgent_unresolved_count() > 0 {
+                                RED
+                            } else {
+                                MUTED
+                            }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.work_inbox.items().is_empty()
+                                && ui.small_button("Load Sample Items").clicked()
+                            {
+                                seed_samples = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    // Quick add actionable item
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inbox_new_subject)
+                                .desired_width(220.0)
+                                .hint_text("Subject (e.g. CI failed on macOS)..."),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inbox_new_details)
+                                .desired_width(250.0)
+                                .hint_text("Details / error snippet..."),
+                        );
+                        if ui.small_button("+ Add").clicked()
+                            && !self.inbox_new_subject.trim().is_empty()
+                        {
+                            add_manual_item = true;
+                        }
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("work_inbox_scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            if self.work_inbox.items().is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Work Inbox is clear. Drop items into `.godeep/inbox.json`, add one above, or click Load Sample Items.",
+                                    )
+                                    .color(MUTED),
+                                );
+                            }
+                            for item in self.work_inbox.items() {
+                                let p_color = if item.resolved {
+                                    MUTED
+                                } else {
+                                    match item.priority {
+                                        InboxPriority::Urgent => RED,
+                                        InboxPriority::High => AMBER,
+                                        InboxPriority::Normal => ACCENT,
+                                    }
+                                };
+                                egui::Frame::group(ui.style())
+                                    .fill(BG_CARD)
+                                    .inner_margin(6)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{} · {}]",
+                                                    item.priority.as_str(),
+                                                    item.category.as_str()
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p_color)
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(&item.subject)
+                                                    .strong()
+                                                    .color(if item.resolved {
+                                                        MUTED
+                                                    } else {
+                                                        Color32::WHITE
+                                                    }),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let done_lbl = if item.resolved {
+                                                        "Reopen"
+                                                    } else {
+                                                        "Mark Done"
+                                                    };
+                                                    if ui.small_button(done_lbl).clicked() {
+                                                        toggle_resolve =
+                                                            Some((item.id.clone(), !item.resolved));
+                                                    }
+                                                    if !item.resolved
+                                                        && ui
+                                                            .add_enabled(
+                                                                !self.agent_running,
+                                                                egui::Button::new(
+                                                                    RichText::new("Fix in Agent")
+                                                                        .color(ACCENT)
+                                                                        .strong(),
+                                                                )
+                                                                .small(),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        agent_prompt_to_run = Some(
+                                                            format_inbox_item_for_agent(item),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if !item.body_preview.is_empty() {
+                                            ui.label(
+                                                RichText::new(&item.body_preview)
+                                                    .size(11.5)
+                                                    .color(MUTED),
+                                            );
+                                        }
+                                        if let Some(path) = &item.related_path {
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(format!("Open {path}"))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(ACCENT),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_rel_path = Some(path.clone());
+                                            }
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
+
+            self.show_inbox_modal = open;
+            if seed_samples {
+                self.work_inbox.seed_samples();
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if add_manual_item {
+                let subject = std::mem::take(&mut self.inbox_new_subject);
+                let details = std::mem::take(&mut self.inbox_new_details);
+                let priority = triage_priority(&subject, &details);
+                let related_path = self
+                    .active_tab
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.path.clone());
+                self.work_inbox.add_item(WorkInboxItem {
+                    id: String::new(),
+                    sender: "workspace@local".into(),
+                    subject,
+                    body_preview: details,
+                    category: InboxCategory::WorkEmail,
+                    priority,
+                    related_path,
+                    resolved: false,
+                });
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if let Some((id, resolved)) = toggle_resolve {
+                self.work_inbox.mark_resolved(&id, resolved);
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if let Some(path) = open_rel_path {
+                self.open_file(&path);
+            }
+            if let Some(prompt) = agent_prompt_to_run {
+                self.show_inbox_modal = false;
+                self.start_agent_turn(prompt, ctx.clone());
+            }
         }
 
         // Modal window inspecting inbuilt Karpathy rules + workspace rules

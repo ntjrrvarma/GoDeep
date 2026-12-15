@@ -5,6 +5,7 @@
 //! sockets during active coding.
 
 pub mod chat;
+pub mod inbox;
 
 use std::env;
 use std::fs;
@@ -15,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use chat::{matrix_send_url, ChannelMessage, CommsConfig, HuddleSession, MatrixRestClient};
+pub use inbox::{
+    format_inbox_item_for_agent, triage_priority, InboxCategory, InboxPriority, WorkInboxItem,
+    WorkInboxStore,
+};
 
 /// Errors emitted by the communications suite.
 #[derive(Debug, Error)]

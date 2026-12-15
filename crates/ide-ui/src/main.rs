@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use godeep_agent_core::{run_react_turn, AgentRunConfig, WorkspaceContext};
+use godeep_comms_suite::WorkInboxStore;
 use godeep_ide_ui::app::run_desktop;
 use godeep_ide_ui::config::resolve_provider_config;
 use godeep_ide_ui::platform;
@@ -79,9 +80,11 @@ async fn run_cli(cmd: &str, args: &[String], dir: PathBuf) -> Result<(), String>
             println!("Active rules: {} ({})", ctx.rules.len(), rule_names.join(", "));
             let mcp_servers = discover_mcp_servers(&dir);
             let org_pack = OrgPackState::load(&dir);
+            let inbox = WorkInboxStore::load(&dir);
             println!("Skills loaded: {}", ctx.skills.len());
             println!("MCP servers configured: {}", mcp_servers.len());
             println!("Org pack: {}", org_pack.summary_label());
+            println!("Work inbox: {} unresolved item(s)", inbox.unresolved_count());
             if let Some(playbook) = &ctx.playbook {
                 println!(
                     "Playbook: {} section(s), {} repo link(s)",
