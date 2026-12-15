@@ -2057,7 +2057,7 @@ impl eframe::App for GoDeepApp {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
                 .collapsible(false)
                 .resizable(false)
-                .fixed_width(540.0)
+                .default_width(540.0)
                 .show(ctx, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_open_query)
