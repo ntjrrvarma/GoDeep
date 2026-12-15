@@ -1,5 +1,5 @@
 #define MyAppName "GoDeep"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.7.0"
 #define MyAppPublisher "GoDeep Contributors"
 #define MyAppExeName "godeep.exe"
 

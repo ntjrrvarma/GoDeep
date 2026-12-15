@@ -327,6 +327,21 @@ impl McpRegistry {
         }
     }
 
+    /// Terminate all active MCP server child processes and clear cached tools.
+    pub fn shutdown_all(&self) {
+        if let Ok(mut clients) = self.clients.write() {
+            clients.clear();
+        }
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.tools.clear();
+            for s in &mut snap.servers {
+                if matches!(s.state, McpServerState::Connected { .. }) {
+                    s.state = McpServerState::Configured;
+                }
+            }
+        }
+    }
+
     /// Create an empty registry with pre-registered in-memory clients (useful for tests).
     pub fn with_clients(
         workspace_root: impl Into<PathBuf>,

@@ -354,4 +354,18 @@ impl LspManager {
         }
         all
     }
+
+    /// Gracefully shut down and drop all active language server processes.
+    pub async fn shutdown_all(&self) {
+        let clients: Vec<Arc<LspClient>> = self
+            .clients
+            .lock()
+            .await
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for c in clients {
+            c.shutdown().await;
+        }
+    }
 }

@@ -89,6 +89,33 @@ impl LlmRouter {
         wire::parse_ollama_tags(&body)
     }
 
+    /// Ask a local Ollama server to immediately unload `model` from RAM/VRAM (`keep_alive: 0`).
+    pub async fn unload_ollama_model(base_url: &str, model: &str) -> Result<(), LlmError> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/api/generate", base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let body = serde_json::json!({
+            "model": trimmed,
+            "keep_alive": 0
+        });
+        let resp = client.post(&url).json(&body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(LlmError::ApiStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(())
+    }
+
     /// Fetch available models from the currently configured provider using its API key/base URL.
     pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
         let client = reqwest::Client::builder()
