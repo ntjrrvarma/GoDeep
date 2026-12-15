@@ -1913,6 +1913,11 @@ impl eframe::App for GoDeepApp {
 
                 // Provider & Model controls
                 let mut should_fetch_models = false;
+                let provider_policy_err = self
+                    .org_pack
+                    .check_provider(&self.config.provider)
+                    .err()
+                    .map(|e| e.to_string());
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("provider_select")
                         .selected_text(&self.config.provider)
@@ -1920,14 +1925,26 @@ impl eframe::App for GoDeepApp {
                         .show_ui(ui, |ui| {
                             for p in ["ollama", "openai_compatible", "openai", "anthropic", "gemini"]
                             {
-                                if ui
-                                    .selectable_value(&mut self.config.provider, p.to_string(), p)
-                                    .changed()
-                                {
-                                    self.available_models.clear();
-                                    self.persist_config();
-                                    should_fetch_models = true;
-                                }
+                                let allowed = self.org_pack.check_provider(p).is_ok();
+                                let label = if allowed {
+                                    p.to_string()
+                                } else {
+                                    format!("{p} (blocked by org)")
+                                };
+                                ui.add_enabled_ui(allowed, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.provider,
+                                            p.to_string(),
+                                            label,
+                                        )
+                                        .changed()
+                                    {
+                                        self.available_models.clear();
+                                        self.persist_config();
+                                        should_fetch_models = true;
+                                    }
+                                });
                             }
                         });
 
@@ -1966,7 +1983,13 @@ impl eframe::App for GoDeepApp {
                     }
                 });
 
-                if !self.models_status.is_empty() {
+                if let Some(err) = &provider_policy_err {
+                    ui.label(
+                        RichText::new(format!("⚠ Org policy: {err}"))
+                            .size(11.0)
+                            .color(RED),
+                    );
+                } else if !self.models_status.is_empty() {
                     let st_color = if self.models_status.starts_with('●') {
                         GREEN
                     } else if self.models_loading {
@@ -1997,7 +2020,7 @@ impl eframe::App for GoDeepApp {
                 {
                     should_fetch_models = true;
                 }
-                if should_fetch_models {
+                if should_fetch_models && provider_policy_err.is_none() {
                     self.fetch_provider_models_async(ctx.clone());
                 }
 
