@@ -25,3 +25,6 @@ Thumbs.db
 
 # Local marketing / social drafts (do not push)
 /LINKEDIN_POST.md
+
+# Local showcase / demo workspace (do not push)
+/godeepdemo/

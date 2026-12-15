@@ -161,6 +161,7 @@ pub struct GoDeepApp {
     file_filter: String,
     create_target: Option<CreateTarget>,
     create_path_input: String,
+    create_input_focus: bool,
     rename_source: Option<String>,
     rename_input: String,
     delete_confirm_path: Option<String>,
@@ -294,6 +295,7 @@ impl GoDeepApp {
             file_filter: String::new(),
             create_target: None,
             create_path_input: String::new(),
+            create_input_focus: false,
             rename_source: None,
             rename_input: String::new(),
             delete_confirm_path: None,
@@ -1342,6 +1344,7 @@ impl GoDeepApp {
         if new_file_pressed {
             self.sidebar_tab = SidebarTab::Files;
             self.create_target = Some(CreateTarget::File);
+            self.create_input_focus = true;
         }
         if quick_open_pressed {
             self.show_quick_open = !self.show_quick_open;
@@ -1592,6 +1595,7 @@ impl eframe::App for GoDeepApp {
                                 .clicked()
                             {
                                 self.create_target = Some(CreateTarget::File);
+                                self.create_input_focus = true;
                             }
                             if ui
                                 .small_button("+ Folder")
@@ -1599,6 +1603,7 @@ impl eframe::App for GoDeepApp {
                                 .clicked()
                             {
                                 self.create_target = Some(CreateTarget::Folder);
+                                self.create_input_focus = true;
                             }
                         });
 
@@ -1613,19 +1618,26 @@ impl eframe::App for GoDeepApp {
                                     .desired_width(f32::INFINITY)
                                     .hint_text(hint),
                             );
+                            if self.create_input_focus {
+                                resp.request_focus();
+                                self.create_input_focus = false;
+                            }
                             ui.horizontal(|ui| {
                                 let enter = resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
                                 if ui.small_button(RichText::new("Create").color(GREEN)).clicked()
                                     || enter
                                 {
                                     let rel = std::mem::take(&mut self.create_path_input);
                                     self.create_target = None;
+                                    self.create_input_focus = false;
                                     self.create_workspace_entry(target, &rel, ctx);
                                 }
-                                if ui.small_button("Cancel").clicked() {
+                                if ui.small_button("Cancel").clicked() || esc {
                                     self.create_path_input.clear();
                                     self.create_target = None;
+                                    self.create_input_focus = false;
                                 }
                             });
                             ui.add_space(4.0);
@@ -1913,6 +1925,11 @@ impl eframe::App for GoDeepApp {
 
                 // Provider & Model controls
                 let mut should_fetch_models = false;
+                let provider_policy_err = self
+                    .org_pack
+                    .check_provider(&self.config.provider)
+                    .err()
+                    .map(|e| e.to_string());
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("provider_select")
                         .selected_text(&self.config.provider)
@@ -1920,14 +1937,26 @@ impl eframe::App for GoDeepApp {
                         .show_ui(ui, |ui| {
                             for p in ["ollama", "openai_compatible", "openai", "anthropic", "gemini"]
                             {
-                                if ui
-                                    .selectable_value(&mut self.config.provider, p.to_string(), p)
-                                    .changed()
-                                {
-                                    self.available_models.clear();
-                                    self.persist_config();
-                                    should_fetch_models = true;
-                                }
+                                let allowed = self.org_pack.check_provider(p).is_ok();
+                                let label = if allowed {
+                                    p.to_string()
+                                } else {
+                                    format!("{p} (blocked by org)")
+                                };
+                                ui.add_enabled_ui(allowed, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.provider,
+                                            p.to_string(),
+                                            label,
+                                        )
+                                        .changed()
+                                    {
+                                        self.available_models.clear();
+                                        self.persist_config();
+                                        should_fetch_models = true;
+                                    }
+                                });
                             }
                         });
 
@@ -1966,7 +1995,13 @@ impl eframe::App for GoDeepApp {
                     }
                 });
 
-                if !self.models_status.is_empty() {
+                if let Some(err) = &provider_policy_err {
+                    ui.label(
+                        RichText::new(format!("⚠ Org policy: {err}"))
+                            .size(11.0)
+                            .color(RED),
+                    );
+                } else if !self.models_status.is_empty() {
                     let st_color = if self.models_status.starts_with('●') {
                         GREEN
                     } else if self.models_loading {
@@ -1997,7 +2032,7 @@ impl eframe::App for GoDeepApp {
                 {
                     should_fetch_models = true;
                 }
-                if should_fetch_models {
+                if should_fetch_models && provider_policy_err.is_none() {
                     self.fetch_provider_models_async(ctx.clone());
                 }
 
@@ -2194,12 +2229,18 @@ impl eframe::App for GoDeepApp {
                 }
 
                 ui.separator();
-                ui.add(
+                let prompt_hint = format!(
+                    "Ask GoDeep Agent... ({}+Enter to send)",
+                    self.platform.primary_modifier
+                );
+                let prompt_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.agent_prompt)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Ask GoDeep Agent..."),
+                        .hint_text(prompt_hint),
                 );
+                let shortcut_send = prompt_resp.has_focus()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.auto_apply, "Auto-apply");
                     if ui
@@ -2212,12 +2253,14 @@ impl eframe::App for GoDeepApp {
                         self.persist_config();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_enabled = !self.agent_running && !self.agent_prompt.trim().is_empty();
-                        if ui
+                        let send_enabled =
+                            !self.agent_running && !self.agent_prompt.trim().is_empty();
+                        let clicked = ui
                             .add_enabled(send_enabled, egui::Button::new("Run Agent"))
-                            .clicked()
-                        {
-                            let prompt = std::mem::take(&mut self.agent_prompt);
+                            .on_hover_text(format!("{}+Enter", self.platform.primary_modifier))
+                            .clicked();
+                        if send_enabled && (clicked || shortcut_send) {
+                            let prompt = std::mem::take(&mut self.agent_prompt).trim().to_string();
                             self.start_agent_turn(prompt, ctx.clone());
                         }
                     });

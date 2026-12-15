@@ -90,9 +90,44 @@ impl McpClient {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            McpError::Spawn(format!("failed to spawn `{}` ({}): {e}", config.name, config.command))
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // On Windows, tools like `npx`, `npm`, and `uvx` are `.cmd`/`.bat` shims
+                // that `CreateProcess` cannot spawn directly without `cmd.exe /C`.
+                let mut fallback = Command::new("cmd.exe");
+                fallback
+                    .arg("/C")
+                    .arg(&config.command)
+                    .args(&config.args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .creation_flags(0x0800_0000);
+                if let Some(cwd) = &config.cwd {
+                    fallback.current_dir(cwd);
+                } else {
+                    fallback.current_dir(workspace_root);
+                }
+                for (k, v) in &config.env {
+                    fallback.env(k, v);
+                }
+                fallback.spawn().map_err(|e2| {
+                    McpError::Spawn(format!(
+                        "failed to spawn `{}` ({}): {e2}",
+                        config.name, config.command
+                    ))
+                })?
+            }
+            Err(e) => {
+                return Err(McpError::Spawn(format!(
+                    "failed to spawn `{}` ({}): {e}",
+                    config.name, config.command
+                )));
+            }
+        };
 
         let stdin = child
             .stdin

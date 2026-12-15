@@ -228,16 +228,51 @@ pub fn is_allowed_check_command(command: &str) -> bool {
         .any(|prefix| trimmed == *prefix || trimmed.starts_with(&format!("{prefix} ")))
 }
 
+fn is_known_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "list_files" | "read_file" | "search_code" | "find_symbols" | "propose_edit" | "run_check"
+    ) || name.starts_with("mcp.")
+}
+
 /// Extract the first fenced ```tool ... ``` JSON call from an LLM response.
+/// Falls back to ```json ... ``` or bare ``` ... ``` blocks when local models
+/// (e.g. Ollama Qwen/Llama) emit a valid known tool JSON payload without the
+/// `tool` fence label.
 pub fn parse_tool_call(text: &str) -> Option<ToolCall> {
-    let start_marker = "```tool";
-    let start = text.find(start_marker)?;
-    let after_marker = &text[start + start_marker.len()..];
-    let body_start = after_marker.find('\n')? + 1;
-    let rest = &after_marker[body_start..];
-    let end = rest.find("```")?;
-    let json_str = rest[..end].trim();
-    serde_json::from_str::<ToolCall>(json_str).ok()
+    if let Some(call) = parse_fenced_tool_call(text, "```tool", false) {
+        return Some(call);
+    }
+    if let Some(call) = parse_fenced_tool_call(text, "```json", true) {
+        return Some(call);
+    }
+    parse_fenced_tool_call(text, "```", true)
+}
+
+fn parse_fenced_tool_call(
+    text: &str,
+    start_marker: &str,
+    require_known_tool: bool,
+) -> Option<ToolCall> {
+    let mut cursor = text;
+    while let Some(start) = cursor.find(start_marker) {
+        let after_marker = &cursor[start + start_marker.len()..];
+        let Some(newline_idx) = after_marker.find('\n') else {
+            break;
+        };
+        let rest = &after_marker[newline_idx + 1..];
+        let Some(end) = rest.find("```") else {
+            break;
+        };
+        let json_str = rest[..end].trim();
+        if let Ok(call) = serde_json::from_str::<ToolCall>(json_str) {
+            if !require_known_tool || is_known_tool_name(&call.name) {
+                return Some(call);
+            }
+        }
+        cursor = &rest[end + 3..];
+    }
+    None
 }
 
 /// Execute a single synchronous workspace tool call against `root` and `index`.
@@ -908,5 +943,17 @@ mod tests {
         drop(client);
         let _ = server_task.await;
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_json_fenced_tool_call_from_local_models() {
+        let output = "Creating calc.py:\n```json\n{\"name\": \"propose_edit\", \"args\": {\"path\": \"calc.py\", \"content\": \"print(1)\\n\"}}\n```";
+        let call = parse_tool_call(output).expect("should parse json-fenced propose_edit");
+        assert_eq!(call.name, "propose_edit");
+        assert_eq!(call.args["path"], "calc.py");
+
+        // Arbitrary JSON snippets that aren't known tools must NOT trigger tool execution.
+        let non_tool = "Example config:\n```json\n{\"name\": \"my-app\", \"args\": {}}\n```";
+        assert!(parse_tool_call(non_tool).is_none());
     }
 }
