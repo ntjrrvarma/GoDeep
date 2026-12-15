@@ -16,18 +16,27 @@ use godeep_agent_core::{
     resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent, AgentRunConfig,
     CheckpointRecord, CheckpointStore, ProposedEdit, WorkspaceContext,
 };
-use godeep_editor_core::compute_unified_diff;
+use godeep_comms_suite::{
+    format_inbox_item_for_agent, triage_priority, ChannelId, DormantCommsRuntime, InboxCategory,
+    InboxPriority, MatrixRestClient, WorkInboxItem, WorkInboxStore,
+};
+use godeep_editor_core::{
+    compute_unified_diff, has_conflict_markers, parse_conflict_markers, resolve_all_conflicts,
+    resolve_conflict, MergeChoice,
+};
 use godeep_index_core::{CodebaseIndexer, SearchHit, SymbolChunk, WorkspaceIndex};
 use godeep_llm_router::LlmRouter;
 use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
 use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
+use godeep_org_pack::{build_oidc_login_request, OrgPackState, STARTER_ORG_PACK_TOML};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
+use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
 use crate::platform::{self, PlatformInfo};
 
 const BG_CANVAS: Color32 = Color32::from_rgb(12, 14, 18);
@@ -108,6 +117,8 @@ enum UiMessage {
     },
     Lsp(LspEvent),
     McpStatus(McpStatusSnapshot),
+    DapStarted(Arc<DapClient>),
+    Dap(DapEvent),
 }
 
 /// Launch the native GPU-accelerated GoDeep desktop application.
@@ -192,6 +203,35 @@ pub struct GoDeepApp {
     mcp_status: McpStatusSnapshot,
     show_mcp_modal: bool,
 
+    // 3-Way Git Merge & DAP Debugger (v0.4)
+    show_merge_modal: bool,
+    show_debug_drawer: bool,
+    dap_client: Option<Arc<DapClient>>,
+    dap_program_input: String,
+    dap_breakpoints: Vec<(String, usize)>,
+    dap_bp_line_input: String,
+    dap_stopped_thread: Option<i64>,
+    dap_frames: Vec<StackFrameInfo>,
+    dap_log: String,
+
+    // Organization Pack & Seat Licensing (v0.5)
+    org_pack: OrgPackState,
+    show_org_modal: bool,
+    oidc_preview_url: Option<String>,
+
+    // Dormant Team Chat & Live Huddles (v0.6)
+    comms: DormantCommsRuntime,
+    show_team_modal: bool,
+    active_channel: String,
+    team_message_input: String,
+    huddle_room_input: String,
+
+    // Actionable Work Inbox (v0.7)
+    work_inbox: WorkInboxStore,
+    show_inbox_modal: bool,
+    inbox_new_subject: String,
+    inbox_new_details: String,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -230,6 +270,8 @@ impl GoDeepApp {
         let lsp = spawn_lsp_manager(&rt, &tx, cc.egui_ctx.clone(), root.clone());
         let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
         let mcp_status = mcp_registry.status_snapshot();
+        let org_pack = OrgPackState::load(&root);
+        let work_inbox = WorkInboxStore::load(&root);
 
         let mut app = Self {
             rt,
@@ -279,6 +321,28 @@ impl GoDeepApp {
             mcp_registry,
             mcp_status,
             show_mcp_modal: false,
+            show_merge_modal: false,
+            show_debug_drawer: false,
+            dap_client: None,
+            dap_program_input: String::new(),
+            dap_breakpoints: Vec::new(),
+            dap_bp_line_input: "1".to_string(),
+            dap_stopped_thread: None,
+            dap_frames: Vec::new(),
+            dap_log: "DAP ready. Add a breakpoint or click Start Debug on the active file.\n"
+                .to_string(),
+            org_pack,
+            show_org_modal: false,
+            oidc_preview_url: None,
+            comms: DormantCommsRuntime::dormant(),
+            show_team_modal: false,
+            active_channel: "#engineering".to_string(),
+            team_message_input: String::new(),
+            huddle_room_input: "godeep-huddle".to_string(),
+            work_inbox,
+            show_inbox_modal: false,
+            inbox_new_subject: String::new(),
+            inbox_new_details: String::new(),
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -330,8 +394,11 @@ impl GoDeepApp {
         self.lsp_doc_versions.clear();
         self.lsp_diagnostics.clear();
         self.lsp_servers_ready.clear();
-        self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root));
+        self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root.clone()));
         self.mcp_status = self.mcp_registry.status_snapshot();
+        self.org_pack = OrgPackState::load(&new_root);
+        self.work_inbox = WorkInboxStore::load(&new_root);
+        self.oidc_preview_url = None;
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
             self.open_file(p);
@@ -798,6 +865,10 @@ impl GoDeepApp {
         if prompt.trim().is_empty() || self.agent_running {
             return;
         }
+        if let Err(err) = self.org_pack.check_provider(&self.config.provider) {
+            self.composer_log.push(ComposerEntry::Error(err.to_string()));
+            return;
+        }
         self.persist_config();
 
         let provider_cfg = match resolve_provider_config(
@@ -1005,8 +1076,126 @@ impl GoDeepApp {
                     }
                     self.mcp_status = snapshot;
                 }
+                UiMessage::DapStarted(client) => {
+                    self.dap_client = Some(client);
+                    self.dap_log.push_str("[dap] Session started.\n");
+                    self.status_banner = "DAP session active".to_string();
+                }
+                UiMessage::Dap(ev) => match ev {
+                    DapEvent::Initialized => {
+                        self.dap_log.push_str("[dap] Adapter initialized.\n");
+                    }
+                    DapEvent::Stopped { reason, thread_id } => {
+                        self.dap_stopped_thread = Some(thread_id);
+                        self.dap_log.push_str(&format!(
+                            "[dap] Stopped ({reason}) on thread {thread_id}.\n"
+                        ));
+                        if let Some(client) = self.dap_client.clone() {
+                            let tx = self.tx.clone();
+                            let c = ctx.clone();
+                            self.rt.spawn(async move {
+                                if let Ok(frames) = client.stack_trace(thread_id).await {
+                                    let _ = tx.send(UiMessage::Dap(DapEvent::StackFrames(frames)));
+                                    c.request_repaint();
+                                }
+                            });
+                        }
+                    }
+                    DapEvent::Output(text) => {
+                        self.dap_log.push_str(&text);
+                    }
+                    DapEvent::StackFrames(frames) => {
+                        self.dap_frames = frames;
+                    }
+                    DapEvent::Terminated => {
+                        self.dap_client = None;
+                        self.dap_stopped_thread = None;
+                        self.dap_log.push_str("[dap] Session terminated.\n");
+                    }
+                    DapEvent::Error(err) => {
+                        self.dap_log.push_str(&format!("[dap error] {err}\n"));
+                    }
+                },
             }
         }
+    }
+
+    fn start_dap_session(&mut self, ctx: egui::Context) {
+        let active_rel = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        let target = if self.dap_program_input.trim().is_empty() {
+            active_rel.clone()
+        } else {
+            self.dap_program_input.trim().to_string()
+        };
+        if target.is_empty() {
+            self.dap_log
+                .push_str("[dap] Open a file or enter a target path first.\n");
+            return;
+        }
+        let Some((adapter, args)) = default_dap_adapter_for_file(&target) else {
+            self.dap_log.push_str(&format!(
+                "[dap] No default debug adapter for `{target}` (supports .rs/.c/.cpp via lldb-dap, .py via debugpy, .go via dlv).\n"
+            ));
+            return;
+        };
+
+        let adapter_cmd = adapter.to_string();
+        let adapter_args: Vec<String> = args.into_iter().map(String::from).collect();
+        let root = self.root.clone();
+        let full_target = root.join(&target).to_string_lossy().to_string();
+        let breakpoints = self.dap_breakpoints.clone();
+        let tx_ui = self.tx.clone();
+
+        self.dap_log.push_str(&format!(
+            "[dap] Launching `{adapter_cmd}` for `{target}`...\n"
+        ));
+
+        self.rt.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let tx_fwd = tx_ui.clone();
+            let ctx_fwd = ctx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let _ = tx_fwd.send(UiMessage::Dap(ev));
+                    ctx_fwd.request_repaint();
+                }
+            });
+
+            match DapClient::spawn(&adapter_cmd, &adapter_args, &root, ev_tx).await {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    if let Err(err) = client.initialize(&adapter_cmd).await {
+                        let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut grouped: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (rel, line) in breakpoints {
+                        let abs = root.join(rel).to_string_lossy().to_string();
+                        grouped.entry(abs).or_default().push(line);
+                    }
+                    for (path, lines) in grouped {
+                        let _ = client.set_breakpoints(&path, &lines).await;
+                    }
+                    if let Err(err) = client.launch(&full_target).await {
+                        let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let _ = client.configuration_done().await;
+                    let _ = tx_ui.send(UiMessage::DapStarted(client));
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn connect_mcp_async(&self, ctx: egui::Context) {
@@ -1135,6 +1324,17 @@ impl eframe::App for GoDeepApp {
                         if ui.selectable_label(self.show_terminal, term_label).clicked() {
                             self.show_terminal = !self.show_terminal;
                         }
+                        let dbg_color = if self.dap_client.is_some() { GREEN } else { MUTED };
+                        if ui
+                            .selectable_label(
+                                self.show_debug_drawer,
+                                RichText::new("Debug").color(dbg_color),
+                            )
+                            .on_hover_text("Toggle DAP Debugger drawer (lldb-dap, debugpy, dlv)")
+                            .clicked()
+                        {
+                            self.show_debug_drawer = !self.show_debug_drawer;
+                        }
                         let all_diags = self.all_lsp_diagnostics();
                         let error_count = all_diags
                             .iter()
@@ -1162,6 +1362,51 @@ impl eframe::App for GoDeepApp {
                             .clicked()
                         {
                             self.show_mcp_modal = !self.show_mcp_modal;
+                        }
+                        let org_color = if self.org_pack.policy.is_some() {
+                            GREEN
+                        } else {
+                            MUTED
+                        };
+                        if ui
+                            .selectable_label(
+                                self.show_org_modal,
+                                RichText::new("Org").color(org_color),
+                            )
+                            .on_hover_text("Organization Pack (org-pack.toml), OIDC SSO & Offline Seat License")
+                            .clicked()
+                        {
+                            self.show_org_modal = !self.show_org_modal;
+                        }
+                        let team_color = if self.comms.is_dormant() { MUTED } else { GREEN };
+                        if ui
+                            .selectable_label(
+                                self.show_team_modal,
+                                RichText::new("Team").color(team_color),
+                            )
+                            .on_hover_text("Dormant-until-invoked Team Chat (Matrix) & LiveKit Huddles")
+                            .clicked()
+                        {
+                            self.show_team_modal = !self.show_team_modal;
+                        }
+                        let inbox_unresolved = self.work_inbox.unresolved_count();
+                        let inbox_color = if self.work_inbox.urgent_unresolved_count() > 0 {
+                            RED
+                        } else if inbox_unresolved > 0 {
+                            AMBER
+                        } else {
+                            MUTED
+                        };
+                        if ui
+                            .selectable_label(
+                                self.show_inbox_modal,
+                                RichText::new(format!("Inbox ({inbox_unresolved})"))
+                                    .color(inbox_color),
+                            )
+                            .on_hover_text("Actionable Work Inbox — 1-click triage to GoDeep Agent")
+                            .clicked()
+                        {
+                            self.show_inbox_modal = !self.show_inbox_modal;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -2026,6 +2271,172 @@ impl eframe::App for GoDeepApp {
             }
         }
 
+        if self.show_debug_drawer {
+            let mut open_frame_path = None;
+            egui::TopBottomPanel::bottom("debug_drawer")
+                .resizable(true)
+                .default_height(185.0)
+                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("DAP DEBUGGER")
+                                .strong()
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dap_program_input)
+                                .desired_width(200.0)
+                                .hint_text("Target file/binary (default: active tab)"),
+                        );
+                        let running = self.dap_client.is_some();
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Button::new(RichText::new("Start Debug").color(GREEN)),
+                            )
+                            .clicked()
+                        {
+                            self.start_dap_session(ctx.clone());
+                        }
+                        let thread_id = self.dap_stopped_thread.unwrap_or(1);
+                        if ui
+                            .add_enabled(running, egui::Button::new("Continue"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.continue_exec(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(running, egui::Button::new("Step Over"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.step_over(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(running, egui::Button::new("Step In"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.step_in(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                running,
+                                egui::Button::new(RichText::new("Stop").color(RED)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.take() {
+                                self.rt.spawn(async move {
+                                    let _ = c.disconnect().await;
+                                });
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.show_debug_drawer = false;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Breakpoint line:").size(11.0).color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dap_bp_line_input)
+                                .desired_width(48.0),
+                        );
+                        if ui.small_button("+ Breakpoint").clicked() {
+                            if let (Some(tab), Ok(line)) = (
+                                self.active_tab.and_then(|i| self.tabs.get(i)),
+                                self.dap_bp_line_input.trim().parse::<usize>(),
+                            ) {
+                                let entry = (tab.path.clone(), line.max(1));
+                                if !self.dap_breakpoints.contains(&entry) {
+                                    self.dap_breakpoints.push(entry);
+                                }
+                            }
+                        }
+                        if !self.dap_breakpoints.is_empty()
+                            && ui.small_button("Clear BPs").clicked()
+                        {
+                            self.dap_breakpoints.clear();
+                        }
+                        for (rel, line) in &self.dap_breakpoints {
+                            ui.label(
+                                RichText::new(format!("● {rel}:{line}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(RED),
+                            );
+                        }
+                    });
+                    ui.separator();
+                    ui.columns(2, |cols| {
+                        cols[0].label(RichText::new("CALL STACK").size(10.5).color(MUTED));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dap_frames_scroll")
+                            .show(&mut cols[0], |ui| {
+                                if self.dap_frames.is_empty() {
+                                    ui.label(RichText::new("No active stack frames.").color(MUTED));
+                                }
+                                for frame in &self.dap_frames {
+                                    let loc = frame
+                                        .path
+                                        .as_deref()
+                                        .unwrap_or("<unknown>");
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new(format!(
+                                                "{}  ({loc}:{})",
+                                                frame.name, frame.line
+                                            ))
+                                            .monospace()
+                                            .size(11.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(p) = &frame.path {
+                                            let rel = Path::new(p)
+                                                .strip_prefix(&self.root)
+                                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                                .unwrap_or_else(|_| p.clone());
+                                            open_frame_path = Some(rel);
+                                        }
+                                    }
+                                }
+                            });
+
+                        cols[1].label(RichText::new("DEBUG CONSOLE").size(10.5).color(MUTED));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dap_console_scroll")
+                            .stick_to_bottom(true)
+                            .show(&mut cols[1], |ui| {
+                                ui.label(
+                                    RichText::new(&self.dap_log)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                            });
+                    });
+                });
+            if let Some(rel) = open_frame_path {
+                self.open_file(&rel);
+            }
+        }
+
         if self.show_search_drawer {
             egui::TopBottomPanel::bottom("search_drawer")
                 .resizable(true)
@@ -2169,6 +2580,39 @@ impl eframe::App for GoDeepApp {
                         Some(i.min(self.tabs.len() - 1))
                     };
                     self.persist_config();
+                }
+
+                // 3-Way Git Conflict Banner (v0.4)
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                    if has_conflict_markers(&tab.content) {
+                        let count = parse_conflict_markers(&tab.content).len();
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(BG_CARD)
+                            .inner_margin(6)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ {count} Git merge conflict(s) detected in {}",
+                                            tab.path
+                                        ))
+                                        .color(AMBER)
+                                        .strong(),
+                                    );
+                                    if ui
+                                        .button(
+                                            RichText::new("Open 3-Way Merge Resolver")
+                                                .color(ACCENT)
+                                                .strong(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_merge_modal = true;
+                                    }
+                                });
+                            });
+                    }
                 }
 
                 // Inline Edit Bar (Cmd/Ctrl+I)
@@ -2479,6 +2923,642 @@ impl eframe::App for GoDeepApp {
                 }
             } else if reload_clicked {
                 self.reload_mcp_async(ctx.clone());
+            }
+        }
+
+        if self.show_merge_modal {
+            let mut open = self.show_merge_modal;
+            let mut pending_resolve: Option<(Option<usize>, MergeChoice)> = None;
+            let mut save_after = false;
+
+            if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                let hunks = parse_conflict_markers(&tab.content);
+                let tab_path = tab.path.clone();
+                egui::Window::new(format!("3-Way Merge Resolver — {tab_path}"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(780.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} remaining conflict(s)", hunks.len()))
+                                    .color(if hunks.is_empty() { GREEN } else { AMBER })
+                                    .strong(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(RichText::new("Save Resolved").color(GREEN))
+                                    .clicked()
+                                {
+                                    save_after = true;
+                                }
+                                if !hunks.is_empty() {
+                                    if ui.small_button("Accept All Both").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptBoth));
+                                    }
+                                    if ui.small_button("Accept All Incoming").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptTheirs));
+                                    }
+                                    if ui.small_button("Accept All Current").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptOurs));
+                                    }
+                                }
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("merge_resolver_scroll")
+                            .max_height(460.0)
+                            .show(ui, |ui| {
+                                if hunks.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "All merge conflicts resolved! Click Save Resolved to write to disk.",
+                                        )
+                                        .color(GREEN),
+                                    );
+                                }
+                                for hunk in &hunks {
+                                    egui::Frame::group(ui.style())
+                                        .fill(BG_CARD)
+                                        .inner_margin(6)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Conflict #{} (lines {}-{})",
+                                                        hunk.index + 1,
+                                                        hunk.start_line,
+                                                        hunk.end_line
+                                                    ))
+                                                    .strong()
+                                                    .color(AMBER),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("Accept Both").clicked() {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptBoth,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("Accept Incoming")
+                                                                    .color(ACCENT),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptTheirs,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("Accept Current")
+                                                                    .color(GREEN),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptOurs,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.columns(2, |cols| {
+                                                cols[0].label(
+                                                    RichText::new(format!(
+                                                        "CURRENT ({})",
+                                                        hunk.ours_label
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(GREEN),
+                                                );
+                                                cols[0].label(
+                                                    RichText::new(&hunk.ours)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                                cols[1].label(
+                                                    RichText::new(format!(
+                                                        "INCOMING ({})",
+                                                        hunk.theirs_label
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(ACCENT),
+                                                );
+                                                cols[1].label(
+                                                    RichText::new(&hunk.theirs)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+            } else {
+                open = false;
+            }
+            self.show_merge_modal = open;
+
+            if let Some((hunk_opt, choice)) = pending_resolve {
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get_mut(i)) {
+                    let updated = match hunk_opt {
+                        Some(idx) => resolve_conflict(&tab.content, idx, choice),
+                        None => Some(resolve_all_conflicts(&tab.content, choice)),
+                    };
+                    if let Some(new_text) = updated {
+                        tab.content = new_text;
+                    }
+                }
+            }
+            if save_after {
+                self.save_active_tab(ctx);
+                self.show_merge_modal = false;
+            }
+        }
+
+        if self.show_org_modal {
+            let mut open = self.show_org_modal;
+            let mut create_starter = false;
+            let mut reload_org = false;
+            let mut build_oidc = false;
+            egui::Window::new("Organization Pack & Seat Licensing (v0.5)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(580.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(self.org_pack.summary_label())
+                                .strong()
+                                .color(if self.org_pack.policy.is_some() { GREEN } else { MUTED }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Reload").clicked() {
+                                reload_org = true;
+                            }
+                            if self.org_pack.policy.is_none()
+                                && ui.small_button("Create starter org-pack.toml").clicked()
+                            {
+                                create_starter = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    if let Some(policy) = &self.org_pack.policy {
+                        ui.label(
+                            RichText::new(format!(
+                                "Org ID: {} · Telemetry: {}",
+                                policy.org_id,
+                                if policy.allow_telemetry { "allowed" } else { "disabled" }
+                            ))
+                            .monospace()
+                            .size(11.5),
+                        );
+                        let provs = if policy.allowed_providers.is_empty() {
+                            "all".to_string()
+                        } else {
+                            policy.allowed_providers.join(", ")
+                        };
+                        ui.label(
+                            RichText::new(format!("Allowed LLM providers: {provs}"))
+                                .monospace()
+                                .size(11.5)
+                                .color(ACCENT),
+                        );
+                        if !policy.allowed_email_domains.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Allowed work email domains: {}",
+                                    policy.allowed_email_domains.join(", ")
+                                ))
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if policy.oidc_issuer.is_some() {
+                            ui.add_space(6.0);
+                            if ui.small_button("Generate Work Email OIDC Login URL").clicked() {
+                                build_oidc = true;
+                            }
+                        }
+                        if let Some(url) = &self.oidc_preview_url {
+                            ui.label(RichText::new(url).monospace().size(10.5).color(ACCENT));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Running in Personal mode (no org-pack.toml found). Teams can drop an `org-pack.toml` in the workspace or `~/.godeep/` to enforce LLM provider allowlists, work-email OIDC SSO, and offline seat licenses.",
+                            )
+                            .color(MUTED),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    match &self.org_pack.license {
+                        Some(lic) => {
+                            let valid_lbl = if self.org_pack.is_license_unexpired() {
+                                ("Active", GREEN)
+                            } else {
+                                ("Expired", RED)
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Seat License [{}]: {} ({}, tier={})",
+                                    valid_lbl.0, lic.subject_email, lic.org_id, lic.tier
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(valid_lbl.1),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("No `.godeep/seat-license.json` installed.")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        }
+                    }
+                });
+            self.show_org_modal = open;
+            if create_starter {
+                let target = self.root.join("org-pack.toml");
+                if fs::write(&target, STARTER_ORG_PACK_TOML).is_ok() {
+                    self.org_pack = OrgPackState::load(&self.root);
+                    self.open_file("org-pack.toml");
+                    self.reindex_workspace(ctx);
+                }
+            } else if reload_org {
+                self.org_pack = OrgPackState::load(&self.root);
+                self.oidc_preview_url = None;
+            } else if build_oidc {
+                if let Some(policy) = &self.org_pack.policy {
+                    match build_oidc_login_request(
+                        policy,
+                        "http://127.0.0.1:41920/callback",
+                        &self.root.display().to_string(),
+                    ) {
+                        Ok(req) => self.oidc_preview_url = Some(req.authorize_url),
+                        Err(err) => self.status_banner = format!("OIDC config error: {err}"),
+                    }
+                }
+            }
+        }
+
+        if self.show_team_modal {
+            let mut open = self.show_team_modal;
+            egui::Window::new("Team Chat & Live Huddles (v0.6 — Dormant Until Invoked)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.comms.is_dormant() {
+                            ui.label(
+                                RichText::new("Status: DORMANT (0 background sockets / 0 MB idle)")
+                                    .color(MUTED),
+                            );
+                            if ui
+                                .button(RichText::new("Wake Team Suite").color(GREEN).strong())
+                                .clicked()
+                            {
+                                self.comms.activate(&self.root);
+                                if let Some(first) = self.comms.channels().first() {
+                                    self.active_channel = first.0.clone();
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("Status: ACTIVE").color(GREEN).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(RichText::new("Sleep (Dormant)").color(AMBER))
+                                    .clicked()
+                                {
+                                    self.comms.deactivate();
+                                }
+                            });
+                        }
+                    });
+
+                    if !self.comms.is_dormant() {
+                        ui.separator();
+                        // LiveKit Huddle bar
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Huddle:").strong().color(ACCENT));
+                            if let Some(huddle) = self.comms.active_huddle().cloned() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Live in `{}` ({} participant) · {}",
+                                        huddle.room_name,
+                                        huddle.participants.len(),
+                                        huddle.join_url()
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(GREEN),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Leave Huddle").color(RED))
+                                    .clicked()
+                                {
+                                    self.comms.leave_huddle();
+                                }
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.huddle_room_input)
+                                        .desired_width(180.0)
+                                        .hint_text("Huddle room name..."),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Start LiveKit Huddle").color(GREEN))
+                                    .clicked()
+                                {
+                                    let room = self.huddle_room_input.trim().to_string();
+                                    if !room.is_empty() {
+                                        let _ = self.comms.start_huddle(&room, "me");
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        // Channel selector
+                        let channels: Vec<String> =
+                            self.comms.channels().iter().map(|c| c.0.clone()).collect();
+                        ui.horizontal_wrapped(|ui| {
+                            for ch in &channels {
+                                ui.selectable_value(&mut self.active_channel, ch.clone(), ch);
+                            }
+                        });
+
+                        let chan_id = ChannelId(self.active_channel.clone());
+                        egui::ScrollArea::vertical()
+                            .id_salt("team_chat_scroll")
+                            .max_height(240.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let msgs = self.comms.messages_for(&chan_id);
+                                if msgs.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "No messages yet. Configure `.godeep/comms.json` with a Matrix homeserver & token for live sync, or post locally here.",
+                                        )
+                                        .color(MUTED),
+                                    );
+                                }
+                                for m in msgs {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}:", m.sender))
+                                                .strong()
+                                                .color(ACCENT),
+                                        );
+                                        ui.label(&m.body);
+                                    });
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.team_message_input)
+                                    .desired_width(ui.available_width() - 75.0)
+                                    .hint_text(format!("Message {}...", self.active_channel)),
+                            );
+                            if ui.button("Send").clicked()
+                                || (resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                let body = std::mem::take(&mut self.team_message_input);
+                                if !body.trim().is_empty() {
+                                    let _ = self.comms.post_local_message(&chan_id, "me", &body);
+                                    if let Some(cfg) =
+                                        self.comms.config().filter(|c| c.has_matrix()).cloned()
+                                    {
+                                        let room = chan_id.0.clone();
+                                        self.rt.spawn(async move {
+                                            let client = MatrixRestClient::new(
+                                                cfg.matrix_homeserver,
+                                                cfg.matrix_access_token,
+                                            );
+                                            let _ = client.send_text(&room, &body).await;
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            self.show_team_modal = open;
+        }
+
+        if self.show_inbox_modal {
+            let mut open = self.show_inbox_modal;
+            let mut agent_prompt_to_run: Option<String> = None;
+            let mut toggle_resolve: Option<(String, bool)> = None;
+            let mut open_rel_path: Option<String> = None;
+            let mut seed_samples = false;
+            let mut add_manual_item = false;
+
+            egui::Window::new("Actionable Work Inbox (v0.7)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(640.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} unresolved ({} urgent)",
+                                self.work_inbox.unresolved_count(),
+                                self.work_inbox.urgent_unresolved_count()
+                            ))
+                            .strong()
+                            .color(if self.work_inbox.urgent_unresolved_count() > 0 {
+                                RED
+                            } else {
+                                MUTED
+                            }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.work_inbox.items().is_empty()
+                                && ui.small_button("Load Sample Items").clicked()
+                            {
+                                seed_samples = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    // Quick add actionable item
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inbox_new_subject)
+                                .desired_width(220.0)
+                                .hint_text("Subject (e.g. CI failed on macOS)..."),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inbox_new_details)
+                                .desired_width(250.0)
+                                .hint_text("Details / error snippet..."),
+                        );
+                        if ui.small_button("+ Add").clicked()
+                            && !self.inbox_new_subject.trim().is_empty()
+                        {
+                            add_manual_item = true;
+                        }
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("work_inbox_scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            if self.work_inbox.items().is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Work Inbox is clear. Drop items into `.godeep/inbox.json`, add one above, or click Load Sample Items.",
+                                    )
+                                    .color(MUTED),
+                                );
+                            }
+                            for item in self.work_inbox.items() {
+                                let p_color = if item.resolved {
+                                    MUTED
+                                } else {
+                                    match item.priority {
+                                        InboxPriority::Urgent => RED,
+                                        InboxPriority::High => AMBER,
+                                        InboxPriority::Normal => ACCENT,
+                                    }
+                                };
+                                egui::Frame::group(ui.style())
+                                    .fill(BG_CARD)
+                                    .inner_margin(6)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{} · {}]",
+                                                    item.priority.as_str(),
+                                                    item.category.as_str()
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p_color)
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(&item.subject)
+                                                    .strong()
+                                                    .color(if item.resolved {
+                                                        MUTED
+                                                    } else {
+                                                        Color32::WHITE
+                                                    }),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let done_lbl = if item.resolved {
+                                                        "Reopen"
+                                                    } else {
+                                                        "Mark Done"
+                                                    };
+                                                    if ui.small_button(done_lbl).clicked() {
+                                                        toggle_resolve =
+                                                            Some((item.id.clone(), !item.resolved));
+                                                    }
+                                                    if !item.resolved
+                                                        && ui
+                                                            .add_enabled(
+                                                                !self.agent_running,
+                                                                egui::Button::new(
+                                                                    RichText::new("Fix in Agent")
+                                                                        .color(ACCENT)
+                                                                        .strong(),
+                                                                )
+                                                                .small(),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        agent_prompt_to_run = Some(
+                                                            format_inbox_item_for_agent(item),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if !item.body_preview.is_empty() {
+                                            ui.label(
+                                                RichText::new(&item.body_preview)
+                                                    .size(11.5)
+                                                    .color(MUTED),
+                                            );
+                                        }
+                                        if let Some(path) = &item.related_path {
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(format!("Open {path}"))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(ACCENT),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_rel_path = Some(path.clone());
+                                            }
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
+
+            self.show_inbox_modal = open;
+            if seed_samples {
+                self.work_inbox.seed_samples();
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if add_manual_item {
+                let subject = std::mem::take(&mut self.inbox_new_subject);
+                let details = std::mem::take(&mut self.inbox_new_details);
+                let priority = triage_priority(&subject, &details);
+                let related_path = self
+                    .active_tab
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.path.clone());
+                self.work_inbox.add_item(WorkInboxItem {
+                    id: String::new(),
+                    sender: "workspace@local".into(),
+                    subject,
+                    body_preview: details,
+                    category: InboxCategory::WorkEmail,
+                    priority,
+                    related_path,
+                    resolved: false,
+                });
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if let Some((id, resolved)) = toggle_resolve {
+                self.work_inbox.mark_resolved(&id, resolved);
+                let _ = self.work_inbox.save(&self.root);
+            }
+            if let Some(path) = open_rel_path {
+                self.open_file(&path);
+            }
+            if let Some(prompt) = agent_prompt_to_run {
+                self.show_inbox_modal = false;
+                self.start_agent_turn(prompt, ctx.clone());
             }
         }
 

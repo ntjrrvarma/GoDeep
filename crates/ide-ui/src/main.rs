@@ -1,8 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use godeep_agent_core::{run_react_turn, AgentRunConfig, WorkspaceContext};
+use godeep_comms_suite::WorkInboxStore;
 use godeep_ide_ui::app::run_desktop;
 use godeep_ide_ui::config::resolve_provider_config;
 use godeep_ide_ui::platform;
@@ -10,6 +13,7 @@ use godeep_ide_ui::WorkbenchShell;
 use godeep_index_core::{CodebaseIndexer, WorkspaceIndex};
 use godeep_llm_router::LlmRouter;
 use godeep_mcp_host::discover_mcp_servers;
+use godeep_org_pack::OrgPackState;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -75,8 +79,12 @@ async fn run_cli(cmd: &str, args: &[String], dir: PathBuf) -> Result<(), String>
             let rule_names: Vec<&str> = ctx.rules.iter().map(|r| r.name.as_str()).collect();
             println!("Active rules: {} ({})", ctx.rules.len(), rule_names.join(", "));
             let mcp_servers = discover_mcp_servers(&dir);
+            let org_pack = OrgPackState::load(&dir);
+            let inbox = WorkInboxStore::load(&dir);
             println!("Skills loaded: {}", ctx.skills.len());
             println!("MCP servers configured: {}", mcp_servers.len());
+            println!("Org pack: {}", org_pack.summary_label());
+            println!("Work inbox: {} unresolved item(s)", inbox.unresolved_count());
             if let Some(playbook) = &ctx.playbook {
                 println!(
                     "Playbook: {} section(s), {} repo link(s)",
