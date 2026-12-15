@@ -5,6 +5,7 @@
 //! state at 60 FPS and dispatches async work to a background Tokio runtime.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -140,11 +141,20 @@ pub struct GoDeepApp {
     file_filter: String,
     create_target: Option<CreateTarget>,
     create_path_input: String,
+    rename_source: Option<String>,
+    rename_input: String,
+    delete_confirm_path: Option<String>,
     git_is_repo: bool,
     git_branch: String,
     git_changed: Vec<GitChangedFile>,
     checkpoints: Vec<CheckpointRecord>,
     show_rules_modal: bool,
+
+    // Quick Open (Cmd/Ctrl+P)
+    show_quick_open: bool,
+    quick_open_query: String,
+    quick_open_selected: usize,
+    quick_open_focus: bool,
 
     // Multi-tab editor + inline edit
     tabs: Vec<EditorTab>,
@@ -215,11 +225,18 @@ impl GoDeepApp {
             file_filter: String::new(),
             create_target: None,
             create_path_input: String::new(),
+            rename_source: None,
+            rename_input: String::new(),
+            delete_confirm_path: None,
             git_is_repo: false,
             git_branch: String::new(),
             git_changed: Vec::new(),
             checkpoints,
             show_rules_modal: false,
+            show_quick_open: false,
+            quick_open_query: String::new(),
+            quick_open_selected: 0,
+            quick_open_focus: false,
             tabs: Vec::new(),
             active_tab: None,
             show_inline_bar: false,
@@ -590,6 +607,89 @@ impl GoDeepApp {
         }
     }
 
+    fn rename_workspace_file(&mut self, old_rel: &str, new_rel: &str, ctx: &egui::Context) {
+        let old_norm = old_rel.trim().replace('\\', "/");
+        let new_norm = new_rel.trim().replace('\\', "/");
+        if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let old_full = match resolve_safe_path(&self.root, &old_norm) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = format!("Invalid source path: {err}");
+                return;
+            }
+        };
+        let new_full = match resolve_safe_path(&self.root, &new_norm) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = format!("Invalid target path: {err}");
+                return;
+            }
+        };
+        if new_full.exists() {
+            self.status_banner = format!("Target already exists: {new_norm}");
+            return;
+        }
+        if let Some(parent) = new_full.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                self.status_banner = format!("Create parent folder failed: {err}");
+                return;
+            }
+        }
+        if let Err(err) = fs::rename(&old_full, &new_full) {
+            self.status_banner = format!("Rename failed: {err}");
+            return;
+        }
+        for tab in &mut self.tabs {
+            if tab.path == old_norm {
+                tab.path = new_norm.clone();
+            }
+        }
+        if self.pinned_files.remove(&old_norm) {
+            self.pinned_files.insert(new_norm.clone());
+        }
+        self.persist_config();
+        self.reindex_workspace(ctx);
+        self.status_banner = format!("Renamed {old_norm} -> {new_norm}");
+    }
+
+    fn delete_workspace_file(&mut self, rel_path: &str, ctx: &egui::Context) {
+        let norm = rel_path.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return;
+        }
+        let full = match resolve_safe_path(&self.root, &norm) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = format!("Invalid path: {err}");
+                return;
+            }
+        };
+        if !full.is_file() {
+            self.status_banner = format!("Not a file: {norm}");
+            return;
+        }
+        let store = CheckpointStore::new(&self.root);
+        let _ = store.capture_before_write(&norm, &format!("Before delete: {norm}"));
+        if let Err(err) = fs::remove_file(&full) {
+            self.status_banner = format!("Delete failed: {err}");
+            return;
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.path == norm) {
+            self.tabs.remove(pos);
+            self.active_tab = if self.tabs.is_empty() {
+                None
+            } else {
+                Some(pos.min(self.tabs.len() - 1))
+            };
+        }
+        self.pinned_files.remove(&norm);
+        self.persist_config();
+        self.reindex_workspace(ctx);
+        self.status_banner = format!("Deleted {norm} (recoverable from Undo tab)");
+    }
+
     fn run_active_file(&mut self, ctx: &egui::Context) {
         let Some(idx) = self.active_tab else {
             return;
@@ -804,6 +904,7 @@ impl GoDeepApp {
         let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let inline_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I));
         let new_file_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
+        let quick_open_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P));
         let term_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Backtick));
         let run_pressed = ctx.input(|i| i.key_pressed(egui::Key::F5));
 
@@ -816,6 +917,14 @@ impl GoDeepApp {
         if new_file_pressed {
             self.sidebar_tab = SidebarTab::Files;
             self.create_target = Some(CreateTarget::File);
+        }
+        if quick_open_pressed {
+            self.show_quick_open = !self.show_quick_open;
+            if self.show_quick_open {
+                self.quick_open_query.clear();
+                self.quick_open_selected = 0;
+                self.quick_open_focus = true;
+            }
         }
         if term_pressed {
             self.show_terminal = !self.show_terminal;
@@ -874,6 +983,18 @@ impl eframe::App for GoDeepApp {
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         self.run_search();
+                    }
+
+                    let qo_label = format!("Quick Open ({}+P)", self.platform.primary_modifier);
+                    if ui
+                        .button(qo_label)
+                        .on_hover_text("Fuzzy find and open any file in workspace")
+                        .clicked()
+                    {
+                        self.show_quick_open = true;
+                        self.quick_open_query.clear();
+                        self.quick_open_selected = 0;
+                        self.quick_open_focus = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1001,6 +1122,66 @@ impl eframe::App for GoDeepApp {
                             ui.add_space(4.0);
                         }
 
+                        if let Some(old_path) = self.rename_source.clone() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Rename {old_path}"))
+                                    .size(11.0)
+                                    .color(ACCENT),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.rename_input)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("New relative path..."),
+                            );
+                            ui.horizontal(|ui| {
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.small_button(RichText::new("Rename").color(GREEN)).clicked()
+                                    || enter
+                                {
+                                    let new_rel = std::mem::take(&mut self.rename_input);
+                                    self.rename_source = None;
+                                    self.rename_workspace_file(&old_path, &new_rel, ctx);
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.rename_input.clear();
+                                    self.rename_source = None;
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
+                        if let Some(del_path) = self.delete_confirm_path.clone() {
+                            ui.add_space(4.0);
+                            egui::Frame::group(ui.style())
+                                .fill(BG_CARD)
+                                .inner_margin(6)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Delete {del_path}?"))
+                                            .size(11.5)
+                                            .color(AMBER)
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button(
+                                                RichText::new("Confirm Delete").color(RED).strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.delete_confirm_path = None;
+                                            self.delete_workspace_file(&del_path, ctx);
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.delete_confirm_path = None;
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+
                         ui.add(
                             egui::TextEdit::singleline(&mut self.file_filter)
                                 .desired_width(f32::INFINITY)
@@ -1030,6 +1211,9 @@ impl eframe::App for GoDeepApp {
                             .and_then(|i| self.tabs.get(i))
                             .map(|t| t.path.clone());
                         let mut clicked_path = None;
+                        let mut context_pin = None;
+                        let mut context_rename = None;
+                        let mut context_delete = None;
 
                         egui::ScrollArea::vertical()
                             .id_salt("file_tree_scroll")
@@ -1037,20 +1221,54 @@ impl eframe::App for GoDeepApp {
                             .show(ui, |ui| {
                                 for path in &files {
                                     let selected = active_path.as_deref() == Some(path.as_str());
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            RichText::new(path).monospace().size(12.0),
-                                        )
-                                        .clicked()
-                                    {
+                                    let resp = ui.selectable_label(
+                                        selected,
+                                        RichText::new(path).monospace().size(12.0),
+                                    );
+                                    if resp.clicked() {
                                         clicked_path = Some(path.clone());
                                     }
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Open").clicked() {
+                                            clicked_path = Some(path.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Pin to Agent (@file)").clicked() {
+                                            context_pin = Some(path.clone());
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Rename...").clicked() {
+                                            context_rename = Some(path.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(RichText::new("Delete").color(RED))
+                                            .clicked()
+                                        {
+                                            context_delete = Some(path.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
                             });
 
                         if let Some(p) = clicked_path {
                             self.open_file(&p);
+                        }
+                        if let Some(p) = context_pin {
+                            self.pinned_files.insert(p);
+                        }
+                        if let Some(p) = context_rename {
+                            self.rename_input = p.clone();
+                            self.rename_source = Some(p);
+                            self.delete_confirm_path = None;
+                            self.create_target = None;
+                        }
+                        if let Some(p) = context_delete {
+                            self.delete_confirm_path = Some(p);
+                            self.rename_source = None;
+                            self.create_target = None;
                         }
 
                         ui.separator();
@@ -1730,23 +1948,44 @@ impl eframe::App for GoDeepApp {
                             .unwrap_or_default()
                             .to_string();
                         let mut layouter =
-                            move |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                            move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
                                 let mut job = crate::syntax::highlight_to_layout_job(text, &ext);
-                                job.wrap.max_width = wrap_width;
+                                job.wrap.max_width = f32::INFINITY;
                                 ui.fonts(|f| f.layout_job(job))
                             };
 
                         let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
+                        let line_count = tab.content.lines().count().max(1)
+                            + usize::from(tab.content.ends_with('\n'));
+                        let gutter_text = format_line_numbers(line_count);
+                        let gutter_width =
+                            ((line_count.to_string().len().max(2) as f32) * 8.0) + 12.0;
+
                         egui::ScrollArea::both()
                             .id_salt("code_editor_scroll")
                             .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut tab.content)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(min_rows)
-                                        .layouter(&mut layouter),
-                                );
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.add_space(2.0);
+                                        ui.add_sized(
+                                            [gutter_width, 0.0],
+                                            egui::Label::new(
+                                                RichText::new(&gutter_text)
+                                                    .monospace()
+                                                    .size(13.0)
+                                                    .color(MUTED),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut tab.content)
+                                            .code_editor()
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(min_rows)
+                                            .layouter(&mut layouter),
+                                    );
+                                });
                             });
                     }
                 } else {
@@ -1760,6 +1999,116 @@ impl eframe::App for GoDeepApp {
                     });
                 }
             });
+
+        // Fuzzy Quick Open modal (Cmd/Ctrl+P)
+        if self.show_quick_open {
+            let mut close_modal = false;
+            let mut open_selected_path = None;
+            let query_snapshot = self.quick_open_query.clone();
+
+            let mut scored_matches: Vec<(i32, String)> = self
+                .index
+                .as_ref()
+                .map(|idx| {
+                    idx.list_files()
+                        .into_iter()
+                        .filter_map(|p| {
+                            let s = p.to_string_lossy().replace('\\', "/");
+                            if query_snapshot.trim().is_empty() {
+                                Some((0, s))
+                            } else {
+                                fuzzy_match_score(&query_snapshot, &s).map(|score| (score, s))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            scored_matches
+                .sort_by_key(|(score, path)| (std::cmp::Reverse(*score), path.clone()));
+            scored_matches.truncate(25);
+
+            if !scored_matches.is_empty() {
+                self.quick_open_selected =
+                    self.quick_open_selected.min(scored_matches.len() - 1);
+            } else {
+                self.quick_open_selected = 0;
+            }
+
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_modal = true;
+            }
+            if !scored_matches.is_empty() {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    self.quick_open_selected =
+                        (self.quick_open_selected + 1) % scored_matches.len();
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    self.quick_open_selected = if self.quick_open_selected == 0 {
+                        scored_matches.len() - 1
+                    } else {
+                        self.quick_open_selected - 1
+                    };
+                }
+            }
+
+            let mut modal_open = self.show_quick_open;
+            egui::Window::new("Quick Open File")
+                .open(&mut modal_open)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
+                .collapsible(false)
+                .resizable(false)
+                .fixed_width(540.0)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_open_query)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Type filename or fuzzy path (↑/↓ + Enter)..."),
+                    );
+                    if self.quick_open_focus {
+                        resp.request_focus();
+                        self.quick_open_focus = false;
+                    }
+                    if resp.changed() {
+                        self.quick_open_selected = 0;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some((_, path)) = scored_matches.get(self.quick_open_selected) {
+                            open_selected_path = Some(path.clone());
+                            close_modal = true;
+                        }
+                    }
+
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("quick_open_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            if scored_matches.is_empty() {
+                                ui.label(RichText::new("No matching files.").color(MUTED));
+                            }
+                            for (idx, (_, path)) in scored_matches.iter().enumerate() {
+                                let is_selected = idx == self.quick_open_selected;
+                                if ui
+                                    .selectable_label(
+                                        is_selected,
+                                        RichText::new(path).monospace().size(12.5),
+                                    )
+                                    .clicked()
+                                {
+                                    open_selected_path = Some(path.clone());
+                                    close_modal = true;
+                                }
+                            }
+                        });
+                });
+
+            if !modal_open || close_modal {
+                self.show_quick_open = false;
+            }
+            if let Some(p) = open_selected_path {
+                self.open_file(&p);
+            }
+        }
 
         // Modal window inspecting inbuilt Karpathy rules + workspace rules
         if self.show_rules_modal {
@@ -1791,6 +2140,68 @@ impl eframe::App for GoDeepApp {
     }
 }
 
+fn format_line_numbers(line_count: usize) -> String {
+    let count = line_count.max(1);
+    let width = count.to_string().len().max(2);
+    let mut out = String::with_capacity(count * (width + 1));
+    for n in 1..=count {
+        if n > 1 {
+            out.push('\n');
+        }
+        let _ = write!(out, "{n:>width$}");
+    }
+    out
+}
+
+fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    let cand_chars: Vec<char> = cand_lower.chars().collect();
+    let basename_start = cand_chars
+        .iter()
+        .rposition(|&c| c == '/')
+        .map_or(0, |pos| pos + 1);
+
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+
+    for (ci, &ch) in cand_chars.iter().enumerate() {
+        if qi < q.len() && ch == q[qi] {
+            score += 10;
+            if prev_match.is_some_and(|p| p + 1 == ci) {
+                score += 12;
+            }
+            if ci == 0 || matches!(cand_chars[ci - 1], '/' | '_' | '-' | '.') {
+                score += 15;
+            }
+            if ci >= basename_start {
+                score += 10;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+        }
+    }
+
+    if qi != q.len() {
+        return None;
+    }
+
+    let q_str: String = q.into_iter().collect();
+    if cand_lower.contains(&q_str) {
+        score += 30;
+    }
+    Some(score - (cand_chars.len() as i32))
+}
+
 fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_PANEL;
@@ -1815,5 +2226,24 @@ mod tests {
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn line_numbers_pad_consistently() {
+        assert_eq!(format_line_numbers(1), " 1");
+        assert_eq!(format_line_numbers(3), " 1\n 2\n 3");
+        let ten = format_line_numbers(10);
+        assert!(ten.starts_with(" 1\n 2\n"));
+        assert!(ten.ends_with("\n10"));
+    }
+
+    #[test]
+    fn fuzzy_match_prioritizes_basename_and_subsequence() {
+        let s_app = fuzzy_match_score("app", "crates/ide-ui/src/app.rs");
+        let s_other = fuzzy_match_score("app", "assets/apple_packaging/notes.txt");
+        assert!(s_app.is_some());
+        assert!(s_other.is_some());
+        assert!(s_app.unwrap() > s_other.unwrap());
+        assert!(fuzzy_match_score("zzz", "crates/ide-ui/src/app.rs").is_none());
     }
 }
