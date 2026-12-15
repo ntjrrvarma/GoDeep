@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod config;
+pub mod dap;
 pub mod platform;
 pub mod syntax;
 

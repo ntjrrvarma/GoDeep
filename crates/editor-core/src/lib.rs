@@ -1,8 +1,14 @@
-//! Headless editor core: text buffer with multi-cursor batch edits
-//! and Myers unified diff engine (backed by `similar`).
+//! Headless editor core: text buffer with multi-cursor batch edits,
+//! Myers unified diff engine (backed by `similar`), and 3-way Git merge resolver.
+
+pub mod merge;
 
 use std::path::PathBuf;
 
+pub use merge::{
+    has_conflict_markers, parse_conflict_markers, resolve_all_conflicts, resolve_conflict,
+    ConflictHunk, MergeChoice,
+};
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 

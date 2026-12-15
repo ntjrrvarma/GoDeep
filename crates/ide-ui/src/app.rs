@@ -16,7 +16,10 @@ use godeep_agent_core::{
     resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent, AgentRunConfig,
     CheckpointRecord, CheckpointStore, ProposedEdit, WorkspaceContext,
 };
-use godeep_editor_core::compute_unified_diff;
+use godeep_editor_core::{
+    compute_unified_diff, has_conflict_markers, parse_conflict_markers, resolve_all_conflicts,
+    resolve_conflict, MergeChoice,
+};
 use godeep_index_core::{CodebaseIndexer, SearchHit, SymbolChunk, WorkspaceIndex};
 use godeep_llm_router::LlmRouter;
 use godeep_lsp_client::{
@@ -28,6 +31,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
+use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
 use crate::platform::{self, PlatformInfo};
 
 const BG_CANVAS: Color32 = Color32::from_rgb(12, 14, 18);
@@ -108,6 +112,8 @@ enum UiMessage {
     },
     Lsp(LspEvent),
     McpStatus(McpStatusSnapshot),
+    DapStarted(Arc<DapClient>),
+    Dap(DapEvent),
 }
 
 /// Launch the native GPU-accelerated GoDeep desktop application.
@@ -191,6 +197,17 @@ pub struct GoDeepApp {
     mcp_registry: Arc<McpRegistry>,
     mcp_status: McpStatusSnapshot,
     show_mcp_modal: bool,
+
+    // 3-Way Git Merge & DAP Debugger (v0.4)
+    show_merge_modal: bool,
+    show_debug_drawer: bool,
+    dap_client: Option<Arc<DapClient>>,
+    dap_program_input: String,
+    dap_breakpoints: Vec<(String, usize)>,
+    dap_bp_line_input: String,
+    dap_stopped_thread: Option<i64>,
+    dap_frames: Vec<StackFrameInfo>,
+    dap_log: String,
 
     // Agent Composer
     api_key: String,
@@ -279,6 +296,16 @@ impl GoDeepApp {
             mcp_registry,
             mcp_status,
             show_mcp_modal: false,
+            show_merge_modal: false,
+            show_debug_drawer: false,
+            dap_client: None,
+            dap_program_input: String::new(),
+            dap_breakpoints: Vec::new(),
+            dap_bp_line_input: "1".to_string(),
+            dap_stopped_thread: None,
+            dap_frames: Vec::new(),
+            dap_log: "DAP ready. Add a breakpoint or click Start Debug on the active file.\n"
+                .to_string(),
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -1005,8 +1032,126 @@ impl GoDeepApp {
                     }
                     self.mcp_status = snapshot;
                 }
+                UiMessage::DapStarted(client) => {
+                    self.dap_client = Some(client);
+                    self.dap_log.push_str("[dap] Session started.\n");
+                    self.status_banner = "DAP session active".to_string();
+                }
+                UiMessage::Dap(ev) => match ev {
+                    DapEvent::Initialized => {
+                        self.dap_log.push_str("[dap] Adapter initialized.\n");
+                    }
+                    DapEvent::Stopped { reason, thread_id } => {
+                        self.dap_stopped_thread = Some(thread_id);
+                        self.dap_log.push_str(&format!(
+                            "[dap] Stopped ({reason}) on thread {thread_id}.\n"
+                        ));
+                        if let Some(client) = self.dap_client.clone() {
+                            let tx = self.tx.clone();
+                            let c = ctx.clone();
+                            self.rt.spawn(async move {
+                                if let Ok(frames) = client.stack_trace(thread_id).await {
+                                    let _ = tx.send(UiMessage::Dap(DapEvent::StackFrames(frames)));
+                                    c.request_repaint();
+                                }
+                            });
+                        }
+                    }
+                    DapEvent::Output(text) => {
+                        self.dap_log.push_str(&text);
+                    }
+                    DapEvent::StackFrames(frames) => {
+                        self.dap_frames = frames;
+                    }
+                    DapEvent::Terminated => {
+                        self.dap_client = None;
+                        self.dap_stopped_thread = None;
+                        self.dap_log.push_str("[dap] Session terminated.\n");
+                    }
+                    DapEvent::Error(err) => {
+                        self.dap_log.push_str(&format!("[dap error] {err}\n"));
+                    }
+                },
             }
         }
+    }
+
+    fn start_dap_session(&mut self, ctx: egui::Context) {
+        let active_rel = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        let target = if self.dap_program_input.trim().is_empty() {
+            active_rel.clone()
+        } else {
+            self.dap_program_input.trim().to_string()
+        };
+        if target.is_empty() {
+            self.dap_log
+                .push_str("[dap] Open a file or enter a target path first.\n");
+            return;
+        }
+        let Some((adapter, args)) = default_dap_adapter_for_file(&target) else {
+            self.dap_log.push_str(&format!(
+                "[dap] No default debug adapter for `{target}` (supports .rs/.c/.cpp via lldb-dap, .py via debugpy, .go via dlv).\n"
+            ));
+            return;
+        };
+
+        let adapter_cmd = adapter.to_string();
+        let adapter_args: Vec<String> = args.into_iter().map(String::from).collect();
+        let root = self.root.clone();
+        let full_target = root.join(&target).to_string_lossy().to_string();
+        let breakpoints = self.dap_breakpoints.clone();
+        let tx_ui = self.tx.clone();
+
+        self.dap_log.push_str(&format!(
+            "[dap] Launching `{adapter_cmd}` for `{target}`...\n"
+        ));
+
+        self.rt.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let tx_fwd = tx_ui.clone();
+            let ctx_fwd = ctx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let _ = tx_fwd.send(UiMessage::Dap(ev));
+                    ctx_fwd.request_repaint();
+                }
+            });
+
+            match DapClient::spawn(&adapter_cmd, &adapter_args, &root, ev_tx).await {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    if let Err(err) = client.initialize(&adapter_cmd).await {
+                        let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut grouped: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (rel, line) in breakpoints {
+                        let abs = root.join(rel).to_string_lossy().to_string();
+                        grouped.entry(abs).or_default().push(line);
+                    }
+                    for (path, lines) in grouped {
+                        let _ = client.set_breakpoints(&path, &lines).await;
+                    }
+                    if let Err(err) = client.launch(&full_target).await {
+                        let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let _ = client.configuration_done().await;
+                    let _ = tx_ui.send(UiMessage::DapStarted(client));
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    let _ = tx_ui.send(UiMessage::Dap(DapEvent::Error(err)));
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn connect_mcp_async(&self, ctx: egui::Context) {
@@ -1134,6 +1279,17 @@ impl eframe::App for GoDeepApp {
                         let term_label = format!("Terminal ({}+`)", self.platform.primary_modifier);
                         if ui.selectable_label(self.show_terminal, term_label).clicked() {
                             self.show_terminal = !self.show_terminal;
+                        }
+                        let dbg_color = if self.dap_client.is_some() { GREEN } else { MUTED };
+                        if ui
+                            .selectable_label(
+                                self.show_debug_drawer,
+                                RichText::new("Debug").color(dbg_color),
+                            )
+                            .on_hover_text("Toggle DAP Debugger drawer (lldb-dap, debugpy, dlv)")
+                            .clicked()
+                        {
+                            self.show_debug_drawer = !self.show_debug_drawer;
                         }
                         let all_diags = self.all_lsp_diagnostics();
                         let error_count = all_diags
@@ -2026,6 +2182,172 @@ impl eframe::App for GoDeepApp {
             }
         }
 
+        if self.show_debug_drawer {
+            let mut open_frame_path = None;
+            egui::TopBottomPanel::bottom("debug_drawer")
+                .resizable(true)
+                .default_height(185.0)
+                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("DAP DEBUGGER")
+                                .strong()
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dap_program_input)
+                                .desired_width(200.0)
+                                .hint_text("Target file/binary (default: active tab)"),
+                        );
+                        let running = self.dap_client.is_some();
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Button::new(RichText::new("Start Debug").color(GREEN)),
+                            )
+                            .clicked()
+                        {
+                            self.start_dap_session(ctx.clone());
+                        }
+                        let thread_id = self.dap_stopped_thread.unwrap_or(1);
+                        if ui
+                            .add_enabled(running, egui::Button::new("Continue"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.continue_exec(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(running, egui::Button::new("Step Over"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.step_over(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(running, egui::Button::new("Step In"))
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.clone() {
+                                self.rt.spawn(async move {
+                                    let _ = c.step_in(thread_id).await;
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                running,
+                                egui::Button::new(RichText::new("Stop").color(RED)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(c) = self.dap_client.take() {
+                                self.rt.spawn(async move {
+                                    let _ = c.disconnect().await;
+                                });
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.show_debug_drawer = false;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Breakpoint line:").size(11.0).color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dap_bp_line_input)
+                                .desired_width(48.0),
+                        );
+                        if ui.small_button("+ Breakpoint").clicked() {
+                            if let (Some(tab), Ok(line)) = (
+                                self.active_tab.and_then(|i| self.tabs.get(i)),
+                                self.dap_bp_line_input.trim().parse::<usize>(),
+                            ) {
+                                let entry = (tab.path.clone(), line.max(1));
+                                if !self.dap_breakpoints.contains(&entry) {
+                                    self.dap_breakpoints.push(entry);
+                                }
+                            }
+                        }
+                        if !self.dap_breakpoints.is_empty()
+                            && ui.small_button("Clear BPs").clicked()
+                        {
+                            self.dap_breakpoints.clear();
+                        }
+                        for (rel, line) in &self.dap_breakpoints {
+                            ui.label(
+                                RichText::new(format!("● {rel}:{line}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(RED),
+                            );
+                        }
+                    });
+                    ui.separator();
+                    ui.columns(2, |cols| {
+                        cols[0].label(RichText::new("CALL STACK").size(10.5).color(MUTED));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dap_frames_scroll")
+                            .show(&mut cols[0], |ui| {
+                                if self.dap_frames.is_empty() {
+                                    ui.label(RichText::new("No active stack frames.").color(MUTED));
+                                }
+                                for frame in &self.dap_frames {
+                                    let loc = frame
+                                        .path
+                                        .as_deref()
+                                        .unwrap_or("<unknown>");
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new(format!(
+                                                "{}  ({loc}:{})",
+                                                frame.name, frame.line
+                                            ))
+                                            .monospace()
+                                            .size(11.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(p) = &frame.path {
+                                            let rel = Path::new(p)
+                                                .strip_prefix(&self.root)
+                                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                                .unwrap_or_else(|_| p.clone());
+                                            open_frame_path = Some(rel);
+                                        }
+                                    }
+                                }
+                            });
+
+                        cols[1].label(RichText::new("DEBUG CONSOLE").size(10.5).color(MUTED));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dap_console_scroll")
+                            .stick_to_bottom(true)
+                            .show(&mut cols[1], |ui| {
+                                ui.label(
+                                    RichText::new(&self.dap_log)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                            });
+                    });
+                });
+            if let Some(rel) = open_frame_path {
+                self.open_file(&rel);
+            }
+        }
+
         if self.show_search_drawer {
             egui::TopBottomPanel::bottom("search_drawer")
                 .resizable(true)
@@ -2169,6 +2491,39 @@ impl eframe::App for GoDeepApp {
                         Some(i.min(self.tabs.len() - 1))
                     };
                     self.persist_config();
+                }
+
+                // 3-Way Git Conflict Banner (v0.4)
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                    if has_conflict_markers(&tab.content) {
+                        let count = parse_conflict_markers(&tab.content).len();
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(BG_CARD)
+                            .inner_margin(6)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ {count} Git merge conflict(s) detected in {}",
+                                            tab.path
+                                        ))
+                                        .color(AMBER)
+                                        .strong(),
+                                    );
+                                    if ui
+                                        .button(
+                                            RichText::new("Open 3-Way Merge Resolver")
+                                                .color(ACCENT)
+                                                .strong(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_merge_modal = true;
+                                    }
+                                });
+                            });
+                    }
                 }
 
                 // Inline Edit Bar (Cmd/Ctrl+I)
@@ -2479,6 +2834,165 @@ impl eframe::App for GoDeepApp {
                 }
             } else if reload_clicked {
                 self.reload_mcp_async(ctx.clone());
+            }
+        }
+
+        if self.show_merge_modal {
+            let mut open = self.show_merge_modal;
+            let mut pending_resolve: Option<(Option<usize>, MergeChoice)> = None;
+            let mut save_after = false;
+
+            if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                let hunks = parse_conflict_markers(&tab.content);
+                let tab_path = tab.path.clone();
+                egui::Window::new(format!("3-Way Merge Resolver — {tab_path}"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(780.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} remaining conflict(s)", hunks.len()))
+                                    .color(if hunks.is_empty() { GREEN } else { AMBER })
+                                    .strong(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(RichText::new("Save Resolved").color(GREEN))
+                                    .clicked()
+                                {
+                                    save_after = true;
+                                }
+                                if !hunks.is_empty() {
+                                    if ui.small_button("Accept All Both").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptBoth));
+                                    }
+                                    if ui.small_button("Accept All Incoming").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptTheirs));
+                                    }
+                                    if ui.small_button("Accept All Current").clicked() {
+                                        pending_resolve = Some((None, MergeChoice::AcceptOurs));
+                                    }
+                                }
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("merge_resolver_scroll")
+                            .max_height(460.0)
+                            .show(ui, |ui| {
+                                if hunks.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "All merge conflicts resolved! Click Save Resolved to write to disk.",
+                                        )
+                                        .color(GREEN),
+                                    );
+                                }
+                                for hunk in &hunks {
+                                    egui::Frame::group(ui.style())
+                                        .fill(BG_CARD)
+                                        .inner_margin(6)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Conflict #{} (lines {}-{})",
+                                                        hunk.index + 1,
+                                                        hunk.start_line,
+                                                        hunk.end_line
+                                                    ))
+                                                    .strong()
+                                                    .color(AMBER),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("Accept Both").clicked() {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptBoth,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("Accept Incoming")
+                                                                    .color(ACCENT),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptTheirs,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("Accept Current")
+                                                                    .color(GREEN),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_resolve = Some((
+                                                                Some(hunk.index),
+                                                                MergeChoice::AcceptOurs,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.columns(2, |cols| {
+                                                cols[0].label(
+                                                    RichText::new(format!(
+                                                        "CURRENT ({})",
+                                                        hunk.ours_label
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(GREEN),
+                                                );
+                                                cols[0].label(
+                                                    RichText::new(&hunk.ours)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                                cols[1].label(
+                                                    RichText::new(format!(
+                                                        "INCOMING ({})",
+                                                        hunk.theirs_label
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(ACCENT),
+                                                );
+                                                cols[1].label(
+                                                    RichText::new(&hunk.theirs)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+            } else {
+                open = false;
+            }
+            self.show_merge_modal = open;
+
+            if let Some((hunk_opt, choice)) = pending_resolve {
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get_mut(i)) {
+                    let updated = match hunk_opt {
+                        Some(idx) => resolve_conflict(&tab.content, idx, choice),
+                        None => Some(resolve_all_conflicts(&tab.content, choice)),
+                    };
+                    if let Some(new_text) = updated {
+                        tab.content = new_text;
+                    }
+                }
+            }
+            if save_after {
+                self.save_active_tab(ctx);
+                self.show_merge_modal = false;
             }
         }
 
