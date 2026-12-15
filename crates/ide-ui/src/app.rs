@@ -26,6 +26,7 @@ use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
 use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
+use godeep_org_pack::{build_oidc_login_request, OrgPackState, STARTER_ORG_PACK_TOML};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -209,6 +210,11 @@ pub struct GoDeepApp {
     dap_frames: Vec<StackFrameInfo>,
     dap_log: String,
 
+    // Organization Pack & Seat Licensing (v0.5)
+    org_pack: OrgPackState,
+    show_org_modal: bool,
+    oidc_preview_url: Option<String>,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -247,6 +253,7 @@ impl GoDeepApp {
         let lsp = spawn_lsp_manager(&rt, &tx, cc.egui_ctx.clone(), root.clone());
         let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
         let mcp_status = mcp_registry.status_snapshot();
+        let org_pack = OrgPackState::load(&root);
 
         let mut app = Self {
             rt,
@@ -306,6 +313,9 @@ impl GoDeepApp {
             dap_frames: Vec::new(),
             dap_log: "DAP ready. Add a breakpoint or click Start Debug on the active file.\n"
                 .to_string(),
+            org_pack,
+            show_org_modal: false,
+            oidc_preview_url: None,
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -357,8 +367,10 @@ impl GoDeepApp {
         self.lsp_doc_versions.clear();
         self.lsp_diagnostics.clear();
         self.lsp_servers_ready.clear();
-        self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root));
+        self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root.clone()));
         self.mcp_status = self.mcp_registry.status_snapshot();
+        self.org_pack = OrgPackState::load(&new_root);
+        self.oidc_preview_url = None;
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
             self.open_file(p);
@@ -823,6 +835,10 @@ impl GoDeepApp {
 
     fn start_agent_turn(&mut self, prompt: String, ctx: egui::Context) {
         if prompt.trim().is_empty() || self.agent_running {
+            return;
+        }
+        if let Err(err) = self.org_pack.check_provider(&self.config.provider) {
+            self.composer_log.push(ComposerEntry::Error(err.to_string()));
             return;
         }
         self.persist_config();
@@ -1318,6 +1334,21 @@ impl eframe::App for GoDeepApp {
                             .clicked()
                         {
                             self.show_mcp_modal = !self.show_mcp_modal;
+                        }
+                        let org_color = if self.org_pack.policy.is_some() {
+                            GREEN
+                        } else {
+                            MUTED
+                        };
+                        if ui
+                            .selectable_label(
+                                self.show_org_modal,
+                                RichText::new("Org").color(org_color),
+                            )
+                            .on_hover_text("Organization Pack (org-pack.toml), OIDC SSO & Offline Seat License")
+                            .clicked()
+                        {
+                            self.show_org_modal = !self.show_org_modal;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -2993,6 +3024,137 @@ impl eframe::App for GoDeepApp {
             if save_after {
                 self.save_active_tab(ctx);
                 self.show_merge_modal = false;
+            }
+        }
+
+        if self.show_org_modal {
+            let mut open = self.show_org_modal;
+            let mut create_starter = false;
+            let mut reload_org = false;
+            let mut build_oidc = false;
+            egui::Window::new("Organization Pack & Seat Licensing (v0.5)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(580.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(self.org_pack.summary_label())
+                                .strong()
+                                .color(if self.org_pack.policy.is_some() { GREEN } else { MUTED }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Reload").clicked() {
+                                reload_org = true;
+                            }
+                            if self.org_pack.policy.is_none()
+                                && ui.small_button("Create starter org-pack.toml").clicked()
+                            {
+                                create_starter = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    if let Some(policy) = &self.org_pack.policy {
+                        ui.label(
+                            RichText::new(format!(
+                                "Org ID: {} · Telemetry: {}",
+                                policy.org_id,
+                                if policy.allow_telemetry { "allowed" } else { "disabled" }
+                            ))
+                            .monospace()
+                            .size(11.5),
+                        );
+                        let provs = if policy.allowed_providers.is_empty() {
+                            "all".to_string()
+                        } else {
+                            policy.allowed_providers.join(", ")
+                        };
+                        ui.label(
+                            RichText::new(format!("Allowed LLM providers: {provs}"))
+                                .monospace()
+                                .size(11.5)
+                                .color(ACCENT),
+                        );
+                        if !policy.allowed_email_domains.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Allowed work email domains: {}",
+                                    policy.allowed_email_domains.join(", ")
+                                ))
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if policy.oidc_issuer.is_some() {
+                            ui.add_space(6.0);
+                            if ui.small_button("Generate Work Email OIDC Login URL").clicked() {
+                                build_oidc = true;
+                            }
+                        }
+                        if let Some(url) = &self.oidc_preview_url {
+                            ui.label(RichText::new(url).monospace().size(10.5).color(ACCENT));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Running in Personal mode (no org-pack.toml found). Teams can drop an `org-pack.toml` in the workspace or `~/.godeep/` to enforce LLM provider allowlists, work-email OIDC SSO, and offline seat licenses.",
+                            )
+                            .color(MUTED),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    match &self.org_pack.license {
+                        Some(lic) => {
+                            let valid_lbl = if self.org_pack.is_license_unexpired() {
+                                ("Active", GREEN)
+                            } else {
+                                ("Expired", RED)
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Seat License [{}]: {} ({}, tier={})",
+                                    valid_lbl.0, lic.subject_email, lic.org_id, lic.tier
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(valid_lbl.1),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("No `.godeep/seat-license.json` installed.")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        }
+                    }
+                });
+            self.show_org_modal = open;
+            if create_starter {
+                let target = self.root.join("org-pack.toml");
+                if fs::write(&target, STARTER_ORG_PACK_TOML).is_ok() {
+                    self.org_pack = OrgPackState::load(&self.root);
+                    self.open_file("org-pack.toml");
+                    self.reindex_workspace(ctx);
+                }
+            } else if reload_org {
+                self.org_pack = OrgPackState::load(&self.root);
+                self.oidc_preview_url = None;
+            } else if build_oidc {
+                if let Some(policy) = &self.org_pack.policy {
+                    match build_oidc_login_request(
+                        policy,
+                        "http://127.0.0.1:41920/callback",
+                        &self.root.display().to_string(),
+                    ) {
+                        Ok(req) => self.oidc_preview_url = Some(req.authorize_url),
+                        Err(err) => self.status_banner = format!("OIDC config error: {err}"),
+                    }
+                }
             }
         }
 

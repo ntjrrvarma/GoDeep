@@ -17,6 +17,7 @@ godeep-index-core = { workspace = true }
 godeep-llm-router = { workspace = true }
 godeep-lsp-client = { workspace = true }
 godeep-mcp-host = { workspace = true }
+godeep-org-pack = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
