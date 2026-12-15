@@ -436,10 +436,13 @@ pub fn build_react_system_prompt_with_tools(
 ) -> String {
     let mut prompt = String::from(
         "You are GoDeep, a fast native Rust AI coding agent.\n\
-         You may inspect or edit the workspace by emitting a single fenced JSON block:\n\
+         You can inspect or edit the workspace by emitting a single fenced JSON tool block:\n\
          ```tool\n\
-         {\"name\": \"search_code\", \"args\": {\"query\": \"LlmRouter\"}}\n\
+         {\"name\": \"propose_edit\", \"args\": {\"path\": \"test.py\", \"content\": \"print('hello')\\n\"}}\n\
          ```\n\
+         CRITICAL RULES:\n\
+         1. Whenever the user asks to create, write, modify, refactor, or fix a file, you MUST emit a ```tool block calling `propose_edit` with the complete file content. Do NOT just paste code in a markdown code block without calling `propose_edit`.\n\
+         2. Emit at most ONE ```tool block per turn, then wait for the tool observation.\n\
          Available tools:\n\
          - list_files: {\"limit\"?: number}\n\
          - read_file: {\"path\": string}\n\
@@ -564,7 +567,8 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
             });
         }
 
-        let mut req = ChatRequest::new(config.model.clone(), messages.clone());
+        let mut req = ChatRequest::new(config.model.clone(), messages.clone())
+            .with_max_tokens(8192);
         if let Some(temp) = config.temperature {
             req = req.with_temperature(temp);
         }

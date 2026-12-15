@@ -16,7 +16,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 pub use types::{
     ChatRequest, LlmError, Message, ProviderConfig, ProviderKind, Role, StreamChunk, TokenUsage,
 };
-pub use wire::{build_request, parse_ollama_tags, parse_stream_line, LineFramer, PreparedRequest};
+pub use wire::{
+    build_request, parse_gemini_models, parse_ollama_tags, parse_openai_models, parse_stream_line,
+    LineFramer, PreparedRequest,
+};
 
 /// Boxed async stream of incremental LLM token chunks.
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + Send>>;
@@ -84,6 +87,92 @@ impl LlmRouter {
         }
         let body = resp.text().await?;
         wire::parse_ollama_tags(&body)
+    }
+
+    /// Fetch available models from the currently configured provider using its API key/base URL.
+    pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()?;
+
+        match &self.config {
+            ProviderConfig::Ollama { base_url } => Self::list_ollama_models(base_url).await,
+            ProviderConfig::OpenAiCompatible { base_url, api_key } => {
+                let url = format!("{}/models", base_url.trim_end_matches('/'));
+                let mut req = client.get(&url);
+                if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    req = req.bearer_auth(key);
+                }
+                let resp = req.send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(LlmError::ApiStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                wire::parse_openai_models(&body)
+            }
+            ProviderConfig::OpenAi { base_url, api_key } => {
+                if api_key.trim().is_empty() {
+                    return Err(LlmError::MissingApiKey("OpenAI"));
+                }
+                let url = format!("{}/models", base_url.trim_end_matches('/'));
+                let resp = client.get(&url).bearer_auth(api_key).send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(LlmError::ApiStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                wire::parse_openai_models(&body)
+            }
+            ProviderConfig::Anthropic { base_url, api_key } => {
+                if api_key.trim().is_empty() {
+                    return Err(LlmError::MissingApiKey("Anthropic"));
+                }
+                let url = format!("{}/models", base_url.trim_end_matches('/'));
+                let resp = client
+                    .get(&url)
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(LlmError::ApiStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                wire::parse_openai_models(&body)
+            }
+            ProviderConfig::Gemini { base_url, api_key } => {
+                if api_key.trim().is_empty() {
+                    return Err(LlmError::MissingApiKey("Gemini"));
+                }
+                let url = format!("{}/models", base_url.trim_end_matches('/'));
+                let resp = client
+                    .get(&url)
+                    .header("x-goog-api-key", api_key)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(LlmError::ApiStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                wire::parse_gemini_models(&body)
+            }
+        }
     }
 
     /// Initiate a streaming chat completion request.

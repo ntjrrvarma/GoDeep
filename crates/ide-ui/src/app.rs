@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
 use godeep_agent_core::{
@@ -31,9 +31,10 @@ use godeep_lsp_client::{
 };
 use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
 use godeep_org_pack::{build_oidc_login_request, OrgPackState, STARTER_ORG_PACK_TOML};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
@@ -103,16 +104,18 @@ enum CreateTarget {
 enum UiMessage {
     Agent(AgentEvent),
     AgentFinished { auto_applied: bool },
-    OllamaModels { reachable: bool, models: Vec<String> },
+    ProviderModels {
+        provider: String,
+        result: Result<Vec<String>, String>,
+    },
     GitStatus {
         is_repo: bool,
         branch: String,
         changed: Vec<GitChangedFile>,
     },
     PickedDirectory(PathBuf),
+    TerminalChunk(String),
     TerminalDone {
-        stdout: String,
-        stderr: String,
         exit_code: i32,
     },
     Lsp(LspEvent),
@@ -185,11 +188,13 @@ pub struct GoDeepApp {
     search_hits: Vec<SearchHit>,
     search_symbols: Vec<SymbolChunk>,
 
-    // Integrated terminal
+    // Integrated interactive terminal
     show_terminal: bool,
     terminal_input: String,
     terminal_output: String,
     terminal_running: bool,
+    terminal_stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    terminal_kill_tx: Option<oneshot::Sender<()>>,
 
     // LSP diagnostics & Problems drawer (v0.2)
     lsp: Arc<LspManager>,
@@ -235,8 +240,9 @@ pub struct GoDeepApp {
     // Agent Composer
     api_key: String,
     auto_apply: bool,
-    ollama_models: Vec<String>,
-    ollama_reachable: Option<bool>,
+    available_models: Vec<String>,
+    models_status: String,
+    models_loading: bool,
     pinned_files: BTreeSet<String>,
     agent_prompt: String,
     agent_running: bool,
@@ -311,8 +317,11 @@ impl GoDeepApp {
             show_terminal: false,
             terminal_input: String::new(),
             terminal_output:
-                "Ready. Commands run natively in your workspace shell.\n".to_string(),
+                "Ready. Commands & interactive stdin run directly inside this IDE terminal.\n"
+                    .to_string(),
             terminal_running: false,
+            terminal_stdin_tx: None,
+            terminal_kill_tx: None,
             lsp,
             lsp_doc_versions: HashMap::new(),
             lsp_diagnostics: HashMap::new(),
@@ -345,8 +354,9 @@ impl GoDeepApp {
             inbox_new_details: String::new(),
             api_key: String::new(),
             auto_apply: false,
-            ollama_models: Vec::new(),
-            ollama_reachable: None,
+            available_models: Vec::new(),
+            models_status: String::new(),
+            models_loading: false,
             pinned_files: BTreeSet::new(),
             agent_prompt: String::new(),
             agent_running: false,
@@ -360,7 +370,7 @@ impl GoDeepApp {
             app.open_file(path);
         }
         app.refresh_git_async(cc.egui_ctx.clone());
-        app.detect_ollama_models_async(cc.egui_ctx.clone());
+        app.fetch_provider_models_async(cc.egui_ctx.clone());
         app.connect_mcp_async(cc.egui_ctx.clone());
         app
     }
@@ -572,11 +582,10 @@ impl GoDeepApp {
         let tx = self.tx.clone();
         let root = self.root.clone();
         self.rt.spawn(async move {
-            let branch_out = Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(&root)
-                .output()
-                .await;
+            let mut branch_cmd = Command::new("git");
+            branch_cmd.args(["branch", "--show-current"]).current_dir(&root);
+            configure_no_window(&mut branch_cmd);
+            let branch_out = branch_cmd.output().await;
             let Ok(branch_out) = branch_out else {
                 let _ = tx.send(UiMessage::GitStatus {
                     is_repo: false,
@@ -599,12 +608,10 @@ impl GoDeepApp {
                 .trim()
                 .to_string();
             let mut changed = Vec::new();
-            if let Ok(out) = Command::new("git")
-                .args(["status", "--porcelain"])
-                .current_dir(&root)
-                .output()
-                .await
-            {
+            let mut status_cmd = Command::new("git");
+            status_cmd.args(["status", "--porcelain"]).current_dir(&root);
+            configure_no_window(&mut status_cmd);
+            if let Ok(out) = status_cmd.output().await {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         if line.len() >= 4 {
@@ -625,39 +632,64 @@ impl GoDeepApp {
         });
     }
 
-    fn detect_ollama_models_async(&self, ctx: egui::Context) {
-        let tx = self.tx.clone();
-        let base = if self.config.base_url.trim().is_empty() {
-            "http://127.0.0.1:11434".to_string()
-        } else {
-            self.config.base_url.trim().to_string()
-        };
-        self.rt.spawn(async move {
-            match LlmRouter::list_ollama_models(&base).await {
-                Ok(models) => {
-                    let _ = tx.send(UiMessage::OllamaModels {
-                        reachable: true,
-                        models,
-                    });
-                }
-                Err(_) => {
-                    let _ = tx.send(UiMessage::OllamaModels {
-                        reachable: false,
-                        models: Vec::new(),
-                    });
-                }
+    fn fetch_provider_models_async(&mut self, ctx: egui::Context) {
+        let provider = self.config.provider.clone();
+        let cfg = match resolve_provider_config(
+            &provider,
+            Some(&self.config.base_url),
+            Some(&self.api_key),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                self.available_models.clear();
+                self.models_loading = false;
+                self.models_status = err;
+                return;
             }
+        };
+        let router = match LlmRouter::new(cfg) {
+            Ok(r) => r,
+            Err(err) => {
+                self.available_models.clear();
+                self.models_loading = false;
+                self.models_status = err.to_string();
+                return;
+            }
+        };
+
+        self.models_loading = true;
+        self.models_status = format!("Fetching {provider} models...");
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = router.list_models().await.map_err(|e| e.to_string());
+            let _ = tx.send(UiMessage::ProviderModels { provider, result });
             ctx.request_repaint();
         });
     }
 
-    fn run_terminal_command_async(&mut self, ctx: egui::Context) {
-        let cmd = self.terminal_input.trim().to_string();
-        if cmd.is_empty() || self.terminal_running {
+    fn submit_terminal_input(&mut self, ctx: egui::Context) {
+        let text = std::mem::take(&mut self.terminal_input);
+        if self.terminal_running {
+            // Send interactive stdin line directly to the running child process.
+            if let Some(tx) = &self.terminal_stdin_tx {
+                let _ = tx.send(format!("{text}\n"));
+                self.terminal_output.push_str(&format!("{text}\n"));
+            }
             return;
         }
-        self.terminal_input.clear();
+        let cmd = text.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
         self.execute_shell_command_async(cmd, ctx);
+    }
+
+    fn stop_terminal_process(&mut self) {
+        if let Some(kill_tx) = self.terminal_kill_tx.take() {
+            let _ = kill_tx.send(());
+        }
+        self.terminal_stdin_tx = None;
+        self.terminal_output.push_str("\n[stopped by user]\n");
     }
 
     fn execute_shell_command_async(&mut self, cmd: String, ctx: egui::Context) {
@@ -667,36 +699,92 @@ impl GoDeepApp {
         self.terminal_running = true;
         self.terminal_output.push_str(&format!("\n$ {cmd}\n"));
 
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+        self.terminal_stdin_tx = Some(stdin_tx);
+        self.terminal_kill_tx = Some(kill_tx);
+
         let tx = self.tx.clone();
         let root = self.root.clone();
         self.rt.spawn(async move {
             let (shell, args) = platform::shell_command(&cmd);
             let mut command = Command::new(&shell);
-            command.args(&args).current_dir(&root);
-            let outcome = tokio::time::timeout(Duration::from_secs(30), command.output()).await;
-            match outcome {
-                Ok(Ok(out)) => {
-                    let _ = tx.send(UiMessage::TerminalDone {
-                        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-                        exit_code: out.status.code().unwrap_or(-1),
-                    });
+            command
+                .args(&args)
+                .current_dir(&root)
+                .env("PYTHONUNBUFFERED", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_no_window(&mut command);
+
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(UiMessage::TerminalChunk(format!(
+                        "failed to run `{shell}`: {err}\n"
+                    )));
+                    let _ = tx.send(UiMessage::TerminalDone { exit_code: -1 });
+                    ctx.request_repaint();
+                    return;
                 }
-                Ok(Err(err)) => {
-                    let _ = tx.send(UiMessage::TerminalDone {
-                        stdout: String::new(),
-                        stderr: format!("failed to run `{shell}`: {err}"),
-                        exit_code: -1,
-                    });
-                }
-                Err(_) => {
-                    let _ = tx.send(UiMessage::TerminalDone {
-                        stdout: String::new(),
-                        stderr: "command timed out after 30s".to_string(),
-                        exit_code: 124,
-                    });
-                }
+            };
+
+            if let Some(mut child_stdin) = child.stdin.take() {
+                tokio::spawn(async move {
+                    while let Some(line) = stdin_rx.recv().await {
+                        if child_stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = child_stdin.flush().await;
+                    }
+                });
             }
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let tx_out = tx.clone();
+                let ctx_out = ctx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stdout.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let _ = tx_out.send(UiMessage::TerminalChunk(chunk));
+                        ctx_out.request_repaint();
+                    }
+                });
+            }
+
+            if let Some(mut stderr) = child.stderr.take() {
+                let tx_err = tx.clone();
+                let ctx_err = ctx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stderr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let _ = tx_err.send(UiMessage::TerminalChunk(chunk));
+                        ctx_err.request_repaint();
+                    }
+                });
+            }
+
+            let exit_code = tokio::select! {
+                status = child.wait() => {
+                    status.ok().and_then(|s| s.code()).unwrap_or(-1)
+                }
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    -1
+                }
+            };
+
+            let _ = tx.send(UiMessage::TerminalDone { exit_code });
             ctx.request_repaint();
         });
     }
@@ -1017,9 +1105,29 @@ impl GoDeepApp {
                         self.reindex_workspace(ctx);
                     }
                 }
-                UiMessage::OllamaModels { reachable, models } => {
-                    self.ollama_reachable = Some(reachable);
-                    self.ollama_models = models;
+                UiMessage::ProviderModels { provider, result } => {
+                    if provider == self.config.provider {
+                        self.models_loading = false;
+                        match result {
+                            Ok(models) => {
+                                let count = models.len();
+                                if !models.is_empty() && !models.contains(&self.config.model) {
+                                    self.config.model = models[0].clone();
+                                    self.persist_config();
+                                }
+                                self.available_models = models;
+                                self.models_status = if count > 0 {
+                                    format!("● {count} {provider} model(s) ready")
+                                } else {
+                                    format!("● {provider} online (no models listed)")
+                                };
+                            }
+                            Err(err) => {
+                                self.available_models.clear();
+                                self.models_status = format!("○ {err}");
+                            }
+                        }
+                    }
                 }
                 UiMessage::GitStatus {
                     is_repo,
@@ -1033,20 +1141,15 @@ impl GoDeepApp {
                 UiMessage::PickedDirectory(path) => {
                     self.switch_workspace(path, ctx);
                 }
-                UiMessage::TerminalDone {
-                    stdout,
-                    stderr,
-                    exit_code,
-                } => {
+                UiMessage::TerminalChunk(chunk) => {
+                    self.terminal_output.push_str(&chunk);
+                }
+                UiMessage::TerminalDone { exit_code } => {
                     self.terminal_running = false;
-                    if !stdout.is_empty() {
-                        self.terminal_output.push_str(&stdout);
-                    }
-                    if !stderr.is_empty() {
-                        self.terminal_output.push_str(&stderr);
-                    }
+                    self.terminal_stdin_tx = None;
+                    self.terminal_kill_tx = None;
                     self.terminal_output
-                        .push_str(&format!("[exit {exit_code}]\n"));
+                        .push_str(&format!("\n[exit {exit_code}]\n"));
                 }
                 UiMessage::Lsp(ev) => match ev {
                     LspEvent::ServerReady {
@@ -1809,6 +1912,7 @@ impl eframe::App for GoDeepApp {
                 ui.separator();
 
                 // Provider & Model controls
+                let mut should_fetch_models = false;
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("provider_select")
                         .selected_text(&self.config.provider)
@@ -1820,75 +1924,82 @@ impl eframe::App for GoDeepApp {
                                     .selectable_value(&mut self.config.provider, p.to_string(), p)
                                     .changed()
                                 {
+                                    self.available_models.clear();
                                     self.persist_config();
+                                    should_fetch_models = true;
                                 }
                             }
                         });
-                    if ui
+
+                    if !self.available_models.is_empty() {
+                        egui::ComboBox::from_id_salt("model_select")
+                            .selected_text(&self.config.model)
+                            .width(195.0)
+                            .show_ui(ui, |ui| {
+                                let models = self.available_models.clone();
+                                for m in models {
+                                    if ui
+                                        .selectable_value(&mut self.config.model, m.clone(), &m)
+                                        .changed()
+                                    {
+                                        self.persist_config();
+                                    }
+                                }
+                            });
+                    } else if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.config.model)
-                                .desired_width(170.0)
-                                .hint_text("Model name"),
+                                .desired_width(195.0)
+                                .hint_text("Model name (click ↻ to load)"),
                         )
                         .lost_focus()
                     {
                         self.persist_config();
                     }
+
                     if ui
-                        .button("↻")
-                        .on_hover_text("Detect local Ollama models")
+                        .add_enabled(!self.models_loading, egui::Button::new("↻"))
+                        .on_hover_text("Fetch available models for selected provider & API key")
                         .clicked()
                     {
-                        self.detect_ollama_models_async(ctx.clone());
+                        should_fetch_models = true;
                     }
                 });
 
-                if self.config.provider == "ollama" {
-                    ui.horizontal_wrapped(|ui| {
-                        match self.ollama_reachable {
-                            Some(true) if !self.ollama_models.is_empty() => {
-                                ui.label(RichText::new("● Ollama:").size(11.0).color(GREEN));
-                                let models = self.ollama_models.clone();
-                                for m in models.iter().take(5) {
-                                    if ui
-                                        .small_button(RichText::new(m).monospace().size(11.0))
-                                        .clicked()
-                                    {
-                                        self.config.model = m.clone();
-                                        self.persist_config();
-                                    }
-                                }
-                            }
-                            Some(true) => {
-                                ui.label(
-                                    RichText::new("● Ollama online (no models pulled)")
-                                        .size(11.0)
-                                        .color(AMBER),
-                                );
-                            }
-                            Some(false) => {
-                                ui.label(
-                                    RichText::new("○ Ollama offline (127.0.0.1:11434)")
-                                        .size(11.0)
-                                        .color(MUTED),
-                                );
-                            }
-                            None => {}
-                        }
-                    });
+                if !self.models_status.is_empty() {
+                    let st_color = if self.models_status.starts_with('●') {
+                        GREEN
+                    } else if self.models_loading {
+                        ACCENT
+                    } else {
+                        MUTED
+                    };
+                    ui.label(RichText::new(&self.models_status).size(11.0).color(st_color));
                 }
 
-                ui.add(
+                let base_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.config.base_url)
                         .desired_width(f32::INFINITY)
                         .hint_text("Optional base URL (e.g. http://127.0.0.1:11434)"),
                 );
-                ui.add(
+                if base_resp.lost_focus() {
+                    self.persist_config();
+                }
+                let key_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.api_key)
                         .password(true)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Optional BYOK API key (in memory only)"),
+                        .hint_text("BYOK API key (in memory only — press Enter to load models)"),
                 );
+                if key_resp.lost_focus()
+                    && !self.api_key.trim().is_empty()
+                    && self.available_models.is_empty()
+                {
+                    should_fetch_models = true;
+                }
+                if should_fetch_models {
+                    self.fetch_provider_models_async(ctx.clone());
+                }
 
                 // Pinned @file chips
                 ui.horizontal_wrapped(|ui| {
@@ -1919,7 +2030,7 @@ impl eframe::App for GoDeepApp {
 
                 egui::ScrollArea::vertical()
                     .id_salt("agent_log_scroll")
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(self.agent_running)
                     .max_height((ui.available_height() - 125.0).max(160.0))
                     .show(ui, |ui| {
                         for (idx, entry) in self.composer_log.iter().enumerate() {
@@ -2137,29 +2248,45 @@ impl eframe::App for GoDeepApp {
                             if ui.small_button("Clear").clicked() {
                                 self.terminal_output.clear();
                             }
+                            if self.terminal_running
+                                && ui
+                                    .small_button(RichText::new("Stop").color(RED).strong())
+                                    .clicked()
+                            {
+                                self.stop_terminal_process();
+                            }
                         });
                     });
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("terminal_out_scroll")
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(self.terminal_running)
                         .max_height((ui.available_height() - 34.0).max(60.0))
                         .show(ui, |ui| {
                             ui.label(RichText::new(&self.terminal_output).monospace().size(12.0));
                         });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("$").monospace().color(ACCENT));
+                        let prompt_glyph = if self.terminal_running { "›" } else { "$" };
+                        let prompt_color = if self.terminal_running { GREEN } else { ACCENT };
+                        ui.label(RichText::new(prompt_glyph).monospace().color(prompt_color));
+                        let hint = if self.terminal_running {
+                            "Program is running — type input and press Enter..."
+                        } else {
+                            "Run shell command (e.g. git status, python test.py)..."
+                        };
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.terminal_input)
-                                .desired_width(ui.available_width() - 60.0)
-                                .hint_text("Run shell command (e.g. git status, cargo test)..."),
+                                .desired_width(ui.available_width() - 68.0)
+                                .hint_text(hint),
                         );
-                        if ui
-                            .add_enabled(!self.terminal_running, egui::Button::new("Run"))
-                            .clicked()
-                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            self.run_terminal_command_async(ctx.clone());
+                        let btn_label = if self.terminal_running { "Send" } else { "Run" };
+                        let submitted = ui.button(btn_label).clicked()
+                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if submitted {
+                            self.submit_terminal_input(ctx.clone());
+                            if self.terminal_running {
+                                resp.request_focus();
+                            }
                         }
                     });
                 });
@@ -3669,6 +3796,19 @@ fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
         score += 30;
     }
     Some(score - (cand_chars.len() as i32))
+}
+
+/// Prevent Windows from popping up an external `System32` console window for child processes.
+fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
 }
 
 fn apply_obsidian_theme(ctx: &egui::Context) {
