@@ -157,10 +157,11 @@ pub fn build_request(
             if api_key.trim().is_empty() {
                 return Err(LlmError::MissingApiKey("Gemini"));
             }
+            let clean_model = request.model.trim().trim_start_matches("models/");
             let url = format!(
                 "{}/models/{}:streamGenerateContent?alt=sse",
                 base_url.trim_end_matches('/'),
-                request.model
+                clean_model
             );
 
             let system_parts: Vec<&str> = request
@@ -422,10 +423,21 @@ pub fn parse_gemini_sse_data(data: &str) -> Result<Option<StreamChunk>, LlmError
         .map_err(|e| LlmError::Parse(format!("invalid Gemini SSE JSON: {e}")))?;
 
     let delta = value
-        .pointer("/candidates/0/content/parts/0/text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            let mut out = String::new();
+            for part in parts {
+                if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
 
     let finish_reason = value
         .pointer("/candidates/0/finishReason")
@@ -464,6 +476,57 @@ pub fn parse_ollama_tags(body: &str) -> Result<Vec<String>, LlmError> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| m.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+/// Parse OpenAI / Anthropic / OpenAI-compatible `/v1/models` JSON response into sorted model IDs.
+pub fn parse_openai_models(body: &str) -> Result<Vec<String>, LlmError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|e| LlmError::Parse(format!("invalid /models JSON: {e}")))?;
+
+    let mut models: Vec<String> = value
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+/// Parse Google Gemini `/v1beta/models` JSON response into sorted `generateContent`-capable IDs.
+pub fn parse_gemini_models(body: &str) -> Result<Vec<String>, LlmError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|e| LlmError::Parse(format!("invalid Gemini /models JSON: {e}")))?;
+
+    let mut models: Vec<String> = value
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    m.get("supportedGenerationMethods")
+                        .and_then(Value::as_array)
+                        .is_none_or(|methods| {
+                            methods
+                                .iter()
+                                .any(|v| v.as_str() == Some("generateContent"))
+                        })
+                })
+                .filter_map(|m| {
+                    m.get("name")
+                        .and_then(Value::as_str)
+                        .map(|n| n.trim_start_matches("models/").to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -637,5 +700,32 @@ mod tests {
         let body = r#"{"models":[{"name":"qwen2.5-coder:7b"},{"name":"llama3.2:3b"},{"name":"qwen2.5-coder:7b"}]}"#;
         let models = parse_ollama_tags(body).expect("valid tags");
         assert_eq!(models, vec!["llama3.2:3b", "qwen2.5-coder:7b"]);
+    }
+
+    #[test]
+    fn parses_openai_and_gemini_model_lists_and_multipart_gemini_sse() {
+        let openai_body = r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#;
+        assert_eq!(
+            parse_openai_models(openai_body).unwrap(),
+            vec!["gpt-4o", "gpt-4o-mini"]
+        );
+
+        let gemini_body = r#"{"models":[
+            {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}
+        ]}"#;
+        assert_eq!(
+            parse_gemini_models(gemini_body).unwrap(),
+            vec!["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+
+        let multi = parse_stream_line(
+            ProviderKind::Gemini,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"hello "},{"text":"world"}]}}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(multi.delta, "hello world");
     }
 }

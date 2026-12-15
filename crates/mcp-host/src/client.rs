@@ -77,6 +77,8 @@ impl McpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
 
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
