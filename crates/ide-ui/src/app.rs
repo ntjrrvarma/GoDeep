@@ -124,13 +124,20 @@ enum UiMessage {
     Dap(DapEvent),
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/godeep-icon-256.png");
+
 /// Launch the native GPU-accelerated GoDeep desktop application.
 pub fn run_desktop(initial_workspace: PathBuf) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_title("GoDeep — Pure-Rust AI IDE");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 620.0])
-            .with_title("GoDeep — Pure-Rust AI IDE"),
+        viewport,
         ..Default::default()
     };
 

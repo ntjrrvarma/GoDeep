@@ -8,6 +8,8 @@
     <string>GoDeep</string>
     <key>CFBundleExecutable</key>
     <string>godeep</string>
+    <key>CFBundleIconFile</key>
+    <string>GoDeep.icns</string>
     <key>CFBundleIdentifier</key>
     <string>dev.godeep.ide</string>
     <key>CFBundleInfoDictionaryVersion</key>
