@@ -735,7 +735,7 @@ impl GoDeepApp {
             return;
         }
         let store = CheckpointStore::new(&self.root);
-        let _ = store.capture_before_write(&norm, &format!("Before delete: {norm}"));
+        let _ = store.capture_before_write(&norm, format!("Before delete: {norm}"));
         if let Err(err) = fs::remove_file(&full) {
             self.status_banner = format!("Delete failed: {err}");
             return;
