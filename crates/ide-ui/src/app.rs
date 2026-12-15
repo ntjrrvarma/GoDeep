@@ -22,6 +22,7 @@ use godeep_llm_router::LlmRouter;
 use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
+use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -106,6 +107,7 @@ enum UiMessage {
         exit_code: i32,
     },
     Lsp(LspEvent),
+    McpStatus(McpStatusSnapshot),
 }
 
 /// Launch the native GPU-accelerated GoDeep desktop application.
@@ -185,6 +187,11 @@ pub struct GoDeepApp {
     lsp_servers_ready: Vec<String>,
     show_problems: bool,
 
+    // MCP Host (.mcp.json) servers & tools (v0.3)
+    mcp_registry: Arc<McpRegistry>,
+    mcp_status: McpStatusSnapshot,
+    show_mcp_modal: bool,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -221,6 +228,8 @@ impl GoDeepApp {
         });
         let checkpoints = CheckpointStore::new(&root).list();
         let lsp = spawn_lsp_manager(&rt, &tx, cc.egui_ctx.clone(), root.clone());
+        let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
+        let mcp_status = mcp_registry.status_snapshot();
 
         let mut app = Self {
             rt,
@@ -267,6 +276,9 @@ impl GoDeepApp {
             lsp_diagnostics: HashMap::new(),
             lsp_servers_ready: Vec::new(),
             show_problems: false,
+            mcp_registry,
+            mcp_status,
+            show_mcp_modal: false,
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -285,6 +297,7 @@ impl GoDeepApp {
         }
         app.refresh_git_async(cc.egui_ctx.clone());
         app.detect_ollama_models_async(cc.egui_ctx.clone());
+        app.connect_mcp_async(cc.egui_ctx.clone());
         app
     }
 
@@ -313,15 +326,18 @@ impl GoDeepApp {
         self.tabs.clear();
         self.active_tab = None;
         self.pinned_files.clear();
-        self.lsp = spawn_lsp_manager(&self.rt, &self.tx, ctx.clone(), new_root);
+        self.lsp = spawn_lsp_manager(&self.rt, &self.tx, ctx.clone(), new_root.clone());
         self.lsp_doc_versions.clear();
         self.lsp_diagnostics.clear();
         self.lsp_servers_ready.clear();
+        self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root));
+        self.mcp_status = self.mcp_registry.status_snapshot();
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
             self.open_file(p);
         }
         self.refresh_git_async(ctx.clone());
+        self.connect_mcp_async(ctx.clone());
         self.status_banner = format!("Opened {}", self.root.display());
     }
 
@@ -817,6 +833,7 @@ impl GoDeepApp {
         cfg.auto_apply_edits = self.auto_apply;
         cfg.allow_check_commands = self.config.allow_check_commands;
         cfg.pinned_files = self.pinned_files.iter().cloned().collect();
+        cfg.mcp_registry = Some(Arc::clone(&self.mcp_registry));
         if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
             cfg.active_context = Some(ActiveFileContext {
                 path: tab.path.clone(),
@@ -981,8 +998,39 @@ impl GoDeepApp {
                         }
                     }
                 },
+                UiMessage::McpStatus(snapshot) => {
+                    let tool_count = snapshot.tools.len();
+                    if tool_count > 0 {
+                        self.status_banner = format!("MCP ready ({tool_count} tools)");
+                    }
+                    self.mcp_status = snapshot;
+                }
             }
         }
+    }
+
+    fn connect_mcp_async(&self, ctx: egui::Context) {
+        if self.mcp_registry.configured_server_count() == 0 {
+            return;
+        }
+        let registry = Arc::clone(&self.mcp_registry);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let snap = registry.connect_all().await;
+            let _ = tx.send(UiMessage::McpStatus(snap));
+            ctx.request_repaint();
+        });
+    }
+
+    fn reload_mcp_async(&mut self, ctx: egui::Context) {
+        let registry = Arc::clone(&self.mcp_registry);
+        let tx = self.tx.clone();
+        self.status_banner = "Reloading .mcp.json servers...".to_string();
+        self.rt.spawn(async move {
+            let snap = registry.reload_and_connect().await;
+            let _ = tx.send(UiMessage::McpStatus(snap));
+            ctx.request_repaint();
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1103,6 +1151,17 @@ impl eframe::App for GoDeepApp {
                             .color(prob_color);
                         if ui.selectable_label(self.show_problems, prob_label).clicked() {
                             self.show_problems = !self.show_problems;
+                        }
+                        let mcp_tools_count = self.mcp_status.tools.len();
+                        let mcp_color = if mcp_tools_count > 0 { ACCENT } else { MUTED };
+                        let mcp_label =
+                            RichText::new(format!("MCP ({mcp_tools_count})")).color(mcp_color);
+                        if ui
+                            .selectable_label(self.show_mcp_modal, mcp_label)
+                            .on_hover_text("Inspect connected .mcp.json servers and tools")
+                            .clicked()
+                        {
+                            self.show_mcp_modal = !self.show_mcp_modal;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -2315,6 +2374,111 @@ impl eframe::App for GoDeepApp {
             }
             if let Some(p) = open_selected_path {
                 self.open_file(&p);
+            }
+        }
+
+        if self.show_mcp_modal {
+            let mut open = self.show_mcp_modal;
+            let mut reload_clicked = false;
+            let mut create_starter = false;
+            egui::Window::new("MCP Host (.mcp.json)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} server(s) · {} tool(s) available to Agent",
+                                self.mcp_status.servers.len(),
+                                self.mcp_status.tools.len()
+                            ))
+                            .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Reload .mcp.json").clicked() {
+                                reload_clicked = true;
+                            }
+                            if !self.root.join(".mcp.json").exists()
+                                && ui.small_button("Create starter .mcp.json").clicked()
+                            {
+                                create_starter = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("mcp_modal_scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            if self.mcp_status.servers.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No MCP servers configured. Add a `.mcp.json` file in your workspace root (or `~/.godeep/mcp.json`) using standard `mcpServers` entries.",
+                                    )
+                                    .color(MUTED),
+                                );
+                            } else {
+                                ui.label(RichText::new("SERVERS").strong().size(11.0).color(MUTED));
+                                for srv in &self.mcp_status.servers {
+                                    let (state_text, color) = match &srv.state {
+                                        McpServerState::Connected { tool_count } => {
+                                            (format!("connected ({tool_count} tools)"), GREEN)
+                                        }
+                                        McpServerState::Configured => ("connecting...".into(), AMBER),
+                                        McpServerState::Disabled => ("disabled".into(), MUTED),
+                                        McpServerState::Failed(err) => (format!("failed: {err}"), RED),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&srv.name).strong().monospace());
+                                        ui.label(
+                                            RichText::new(format!("({})", srv.command))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(MUTED),
+                                        );
+                                        ui.label(RichText::new(state_text).size(11.5).color(color));
+                                    });
+                                }
+                            }
+
+                            if !self.mcp_status.tools.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("DISCOVERED TOOLS")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(MUTED),
+                                );
+                                for tool in &self.mcp_status.tools {
+                                    ui.label(
+                                        RichText::new(tool.qualified_name())
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(ACCENT),
+                                    );
+                                    if !tool.description.is_empty() {
+                                        ui.label(
+                                            RichText::new(&tool.description)
+                                                .size(11.5)
+                                                .color(MUTED),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                });
+            self.show_mcp_modal = open;
+            if create_starter {
+                let starter = "{\n  \"mcpServers\": {\n    \"example-disabled\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-everything\"],\n      \"disabled\": true\n    }\n  }\n}\n";
+                if fs::write(self.root.join(".mcp.json"), starter).is_ok() {
+                    self.open_file(".mcp.json");
+                    self.reindex_workspace(ctx);
+                    self.reload_mcp_async(ctx.clone());
+                }
+            } else if reload_clicked {
+                self.reload_mcp_async(ctx.clone());
             }
         }
 

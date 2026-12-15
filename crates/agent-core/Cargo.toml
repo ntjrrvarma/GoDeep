@@ -9,6 +9,7 @@ futures-util = { workspace = true }
 godeep-editor-core = { workspace = true }
 godeep-index-core = { workspace = true }
 godeep-llm-router = { workspace = true }
+godeep-mcp-host = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

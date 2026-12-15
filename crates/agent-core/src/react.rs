@@ -6,12 +6,14 @@ use std::fs;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use godeep_editor_core::{compute_unified_diff, FileDiff};
 use godeep_index_core::{CodebaseIndexer, WorkspaceIndex};
 use godeep_llm_router::{ChatRequest, LlmError, LlmRouter, Message};
+use godeep_mcp_host::{McpRegistry, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -99,6 +101,7 @@ pub struct AgentRunConfig {
     pub temperature: Option<f32>,
     pub active_context: Option<ActiveFileContext>,
     pub pinned_files: Vec<String>,
+    pub mcp_registry: Option<Arc<McpRegistry>>,
 }
 
 impl AgentRunConfig {
@@ -111,6 +114,7 @@ impl AgentRunConfig {
             temperature: Some(0.2),
             active_context: None,
             pinned_files: Vec::new(),
+            mcp_registry: None,
         }
     }
 }
@@ -422,6 +426,14 @@ pub fn build_react_system_prompt_with_options(
     context: &WorkspaceContext,
     allow_check_commands: bool,
 ) -> String {
+    build_react_system_prompt_with_tools(context, allow_check_commands, &[])
+}
+
+pub fn build_react_system_prompt_with_tools(
+    context: &WorkspaceContext,
+    allow_check_commands: bool,
+    mcp_tools: &[ToolDescriptor],
+) -> String {
     let mut prompt = String::from(
         "You are GoDeep, a fast native Rust AI coding agent.\n\
          You may inspect or edit the workspace by emitting a single fenced JSON block:\n\
@@ -440,6 +452,18 @@ pub fn build_react_system_prompt_with_options(
         prompt.push_str(
             "- run_check: {\"command\": string} (safe allowlisted build/test commands like `cargo test`, `cargo clippy`, `npm test`, `pytest`, `go test` to verify your changes before finishing)\n",
         );
+    }
+
+    if !mcp_tools.is_empty() {
+        prompt.push_str("External MCP tools (pass JSON object as `args`):\n");
+        for tool in mcp_tools.iter().take(40) {
+            let desc = if tool.description.trim().is_empty() {
+                "External MCP tool"
+            } else {
+                tool.description.trim()
+            };
+            prompt.push_str(&format!("- {}: {}\n", tool.qualified_name(), desc));
+        }
     }
 
     prompt.push_str("When you have enough information, reply directly without a ```tool``` block.\n");
@@ -514,10 +538,16 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
     tx: Option<mpsc::UnboundedSender<AgentEvent>>,
 ) -> Result<AgentTurnResult, AgentError> {
     let enriched_prompt = format_user_prompt_with_context(root, user_prompt, config);
+    let mcp_tools = config
+        .mcp_registry
+        .as_ref()
+        .map(|r| r.cached_tools())
+        .unwrap_or_default();
     let mut messages = vec![
-        Message::system(build_react_system_prompt_with_options(
+        Message::system(build_react_system_prompt_with_tools(
             context,
             config.allow_check_commands,
+            &mcp_tools,
         )),
         Message::user(enriched_prompt),
     ];
@@ -555,6 +585,21 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
                     (
                         "Tool error: run_check is disabled (enable Verify / Self-Check toggle to allow)."
                             .to_string(),
+                        None,
+                    )
+                }
+            } else if call.name.starts_with("mcp.") {
+                if let Some(registry) = &config.mcp_registry {
+                    match registry
+                        .call_qualified_tool(&call.name, call.args.clone())
+                        .await
+                    {
+                        Ok(out) => (out, None),
+                        Err(err) => (format!("MCP tool error: {err}"), None),
+                    }
+                } else {
+                    (
+                        "MCP tool error: no MCP registry configured for this turn.".to_string(),
                         None,
                     )
                 }
@@ -764,6 +809,100 @@ mod tests {
         let on_disk = fs::read_to_string(root.join("src/main.rs")).unwrap();
         assert!(on_disk.contains("v1"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn react_loop_routes_mcp_tool_calls_to_registry() {
+        use godeep_mcp_host::{encode_json_line, McpClient, MCP_PROTOCOL_VERSION};
+        use std::collections::HashMap;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("godeep_mcp_react_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("README.md"), "# Demo\n").unwrap();
+        let index = WorkspaceIndex::build(&root).unwrap();
+        let ctx = WorkspaceContext::load(&root).unwrap();
+
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (server_read, client_write) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap_or_default();
+                let id = req.get("id").cloned();
+                if method == "notifications/initialized" {
+                    continue;
+                }
+                let resp = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+                    }),
+                    "tools/call" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "issue #42: add MCP host" }],
+                            "isError": false
+                        }
+                    }),
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let encoded = encode_json_line(&resp).unwrap();
+                server_write.write_all(encoded.as_bytes()).await.unwrap();
+                server_write.flush().await.unwrap();
+            }
+        });
+
+        let client = Arc::new(McpClient::from_streams("tracker", client_read, client_write, None));
+        client.initialize().await.unwrap();
+        let tool = ToolDescriptor {
+            server: "tracker".into(),
+            name: "get_issue".into(),
+            description: "Fetch issue details".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let prompt =
+            build_react_system_prompt_with_tools(&ctx, false, std::slice::from_ref(&tool));
+        assert!(prompt.contains("mcp.tracker.get_issue"));
+
+        let mut clients = HashMap::new();
+        clients.insert("tracker".to_string(), Arc::clone(&client));
+        let registry = Arc::new(McpRegistry::with_clients(&root, clients, vec![tool]));
+
+        let backend = MockBackend::new(vec![
+            "Fetching issue.\n```tool\n{\"name\":\"mcp.tracker.get_issue\",\"args\":{\"id\":42}}\n```",
+            "Issue #42 is about adding the MCP host.",
+        ]);
+
+        let mut run_cfg = AgentRunConfig::new("mock-model");
+        run_cfg.mcp_registry = Some(registry);
+
+        let result = run_react_turn(&backend, &root, &index, &ctx, "Check issue 42", &run_cfg)
+            .await
+            .expect("react turn with MCP tool succeeds");
+
+        assert_eq!(result.steps.len(), 2);
+        assert_eq!(
+            result.steps[0].observation.as_deref(),
+            Some("issue #42: add MCP host")
+        );
+        assert_eq!(
+            result.final_answer,
+            "Issue #42 is about adding the MCP host."
+        );
+
+        drop(run_cfg);
+        drop(client);
+        let _ = server_task.await;
         let _ = fs::remove_dir_all(&root);
     }
 }
