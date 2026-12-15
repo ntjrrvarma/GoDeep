@@ -16,6 +16,7 @@ use godeep_agent_core::{
     resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent, AgentRunConfig,
     CheckpointRecord, CheckpointStore, ProposedEdit, WorkspaceContext,
 };
+use godeep_comms_suite::{ChannelId, DormantCommsRuntime, MatrixRestClient};
 use godeep_editor_core::{
     compute_unified_diff, has_conflict_markers, parse_conflict_markers, resolve_all_conflicts,
     resolve_conflict, MergeChoice,
@@ -215,6 +216,13 @@ pub struct GoDeepApp {
     show_org_modal: bool,
     oidc_preview_url: Option<String>,
 
+    // Dormant Team Chat & Live Huddles (v0.6)
+    comms: DormantCommsRuntime,
+    show_team_modal: bool,
+    active_channel: String,
+    team_message_input: String,
+    huddle_room_input: String,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -316,6 +324,11 @@ impl GoDeepApp {
             org_pack,
             show_org_modal: false,
             oidc_preview_url: None,
+            comms: DormantCommsRuntime::dormant(),
+            show_team_modal: false,
+            active_channel: "#engineering".to_string(),
+            team_message_input: String::new(),
+            huddle_room_input: "godeep-huddle".to_string(),
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -1349,6 +1362,17 @@ impl eframe::App for GoDeepApp {
                             .clicked()
                         {
                             self.show_org_modal = !self.show_org_modal;
+                        }
+                        let team_color = if self.comms.is_dormant() { MUTED } else { GREEN };
+                        if ui
+                            .selectable_label(
+                                self.show_team_modal,
+                                RichText::new("Team").color(team_color),
+                            )
+                            .on_hover_text("Dormant-until-invoked Team Chat (Matrix) & LiveKit Huddles")
+                            .clicked()
+                        {
+                            self.show_team_modal = !self.show_team_modal;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -3156,6 +3180,152 @@ impl eframe::App for GoDeepApp {
                     }
                 }
             }
+        }
+
+        if self.show_team_modal {
+            let mut open = self.show_team_modal;
+            egui::Window::new("Team Chat & Live Huddles (v0.6 — Dormant Until Invoked)")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.comms.is_dormant() {
+                            ui.label(
+                                RichText::new("Status: DORMANT (0 background sockets / 0 MB idle)")
+                                    .color(MUTED),
+                            );
+                            if ui
+                                .button(RichText::new("Wake Team Suite").color(GREEN).strong())
+                                .clicked()
+                            {
+                                self.comms.activate(&self.root);
+                                if let Some(first) = self.comms.channels().first() {
+                                    self.active_channel = first.0.clone();
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("Status: ACTIVE").color(GREEN).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(RichText::new("Sleep (Dormant)").color(AMBER))
+                                    .clicked()
+                                {
+                                    self.comms.deactivate();
+                                }
+                            });
+                        }
+                    });
+
+                    if !self.comms.is_dormant() {
+                        ui.separator();
+                        // LiveKit Huddle bar
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Huddle:").strong().color(ACCENT));
+                            if let Some(huddle) = self.comms.active_huddle().cloned() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Live in `{}` ({} participant) · {}",
+                                        huddle.room_name,
+                                        huddle.participants.len(),
+                                        huddle.join_url()
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(GREEN),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Leave Huddle").color(RED))
+                                    .clicked()
+                                {
+                                    self.comms.leave_huddle();
+                                }
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.huddle_room_input)
+                                        .desired_width(180.0)
+                                        .hint_text("Huddle room name..."),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Start LiveKit Huddle").color(GREEN))
+                                    .clicked()
+                                {
+                                    let room = self.huddle_room_input.trim().to_string();
+                                    if !room.is_empty() {
+                                        let _ = self.comms.start_huddle(&room, "me");
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        // Channel selector
+                        let channels: Vec<String> =
+                            self.comms.channels().iter().map(|c| c.0.clone()).collect();
+                        ui.horizontal_wrapped(|ui| {
+                            for ch in &channels {
+                                ui.selectable_value(&mut self.active_channel, ch.clone(), ch);
+                            }
+                        });
+
+                        let chan_id = ChannelId(self.active_channel.clone());
+                        egui::ScrollArea::vertical()
+                            .id_salt("team_chat_scroll")
+                            .max_height(240.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let msgs = self.comms.messages_for(&chan_id);
+                                if msgs.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "No messages yet. Configure `.godeep/comms.json` with a Matrix homeserver & token for live sync, or post locally here.",
+                                        )
+                                        .color(MUTED),
+                                    );
+                                }
+                                for m in msgs {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}:", m.sender))
+                                                .strong()
+                                                .color(ACCENT),
+                                        );
+                                        ui.label(&m.body);
+                                    });
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.team_message_input)
+                                    .desired_width(ui.available_width() - 75.0)
+                                    .hint_text(format!("Message {}...", self.active_channel)),
+                            );
+                            if ui.button("Send").clicked()
+                                || (resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                let body = std::mem::take(&mut self.team_message_input);
+                                if !body.trim().is_empty() {
+                                    let _ = self.comms.post_local_message(&chan_id, "me", &body);
+                                    if let Some(cfg) =
+                                        self.comms.config().filter(|c| c.has_matrix()).cloned()
+                                    {
+                                        let room = chan_id.0.clone();
+                                        self.rt.spawn(async move {
+                                            let client = MatrixRestClient::new(
+                                                cfg.matrix_homeserver,
+                                                cfg.matrix_access_token,
+                                            );
+                                            let _ = client.send_text(&room, &body).await;
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            self.show_team_modal = open;
         }
 
         // Modal window inspecting inbuilt Karpathy rules + workspace rules

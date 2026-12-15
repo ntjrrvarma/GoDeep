@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 eframe = { workspace = true }
 godeep-agent-core = { workspace = true }
+godeep-comms-suite = { workspace = true }
 godeep-editor-core = { workspace = true }
 godeep-event-bus = { workspace = true }
 godeep-index-core = { workspace = true }
