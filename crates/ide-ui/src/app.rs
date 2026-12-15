@@ -161,6 +161,7 @@ pub struct GoDeepApp {
     file_filter: String,
     create_target: Option<CreateTarget>,
     create_path_input: String,
+    create_input_focus: bool,
     rename_source: Option<String>,
     rename_input: String,
     delete_confirm_path: Option<String>,
@@ -294,6 +295,7 @@ impl GoDeepApp {
             file_filter: String::new(),
             create_target: None,
             create_path_input: String::new(),
+            create_input_focus: false,
             rename_source: None,
             rename_input: String::new(),
             delete_confirm_path: None,
@@ -1342,6 +1344,7 @@ impl GoDeepApp {
         if new_file_pressed {
             self.sidebar_tab = SidebarTab::Files;
             self.create_target = Some(CreateTarget::File);
+            self.create_input_focus = true;
         }
         if quick_open_pressed {
             self.show_quick_open = !self.show_quick_open;
@@ -1592,6 +1595,7 @@ impl eframe::App for GoDeepApp {
                                 .clicked()
                             {
                                 self.create_target = Some(CreateTarget::File);
+                                self.create_input_focus = true;
                             }
                             if ui
                                 .small_button("+ Folder")
@@ -1599,6 +1603,7 @@ impl eframe::App for GoDeepApp {
                                 .clicked()
                             {
                                 self.create_target = Some(CreateTarget::Folder);
+                                self.create_input_focus = true;
                             }
                         });
 
@@ -1613,19 +1618,26 @@ impl eframe::App for GoDeepApp {
                                     .desired_width(f32::INFINITY)
                                     .hint_text(hint),
                             );
+                            if self.create_input_focus {
+                                resp.request_focus();
+                                self.create_input_focus = false;
+                            }
                             ui.horizontal(|ui| {
                                 let enter = resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
                                 if ui.small_button(RichText::new("Create").color(GREEN)).clicked()
                                     || enter
                                 {
                                     let rel = std::mem::take(&mut self.create_path_input);
                                     self.create_target = None;
+                                    self.create_input_focus = false;
                                     self.create_workspace_entry(target, &rel, ctx);
                                 }
-                                if ui.small_button("Cancel").clicked() {
+                                if ui.small_button("Cancel").clicked() || esc {
                                     self.create_path_input.clear();
                                     self.create_target = None;
+                                    self.create_input_focus = false;
                                 }
                             });
                             ui.add_space(4.0);
@@ -2217,12 +2229,18 @@ impl eframe::App for GoDeepApp {
                 }
 
                 ui.separator();
-                ui.add(
+                let prompt_hint = format!(
+                    "Ask GoDeep Agent... ({}+Enter to send)",
+                    self.platform.primary_modifier
+                );
+                let prompt_resp = ui.add(
                     egui::TextEdit::multiline(&mut self.agent_prompt)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Ask GoDeep Agent..."),
+                        .hint_text(prompt_hint),
                 );
+                let shortcut_send = prompt_resp.has_focus()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.auto_apply, "Auto-apply");
                     if ui
@@ -2235,12 +2253,14 @@ impl eframe::App for GoDeepApp {
                         self.persist_config();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_enabled = !self.agent_running && !self.agent_prompt.trim().is_empty();
-                        if ui
+                        let send_enabled =
+                            !self.agent_running && !self.agent_prompt.trim().is_empty();
+                        let clicked = ui
                             .add_enabled(send_enabled, egui::Button::new("Run Agent"))
-                            .clicked()
-                        {
-                            let prompt = std::mem::take(&mut self.agent_prompt);
+                            .on_hover_text(format!("{}+Enter", self.platform.primary_modifier))
+                            .clicked();
+                        if send_enabled && (clicked || shortcut_send) {
+                            let prompt = std::mem::take(&mut self.agent_prompt).trim().to_string();
                             self.start_agent_turn(prompt, ctx.clone());
                         }
                     });
