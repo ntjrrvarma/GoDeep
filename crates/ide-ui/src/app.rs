@@ -4,7 +4,7 @@
 //! execution remain inside the headless workspace crates; this module renders
 //! state at 60 FPS and dispatches async work to a background Tokio runtime.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ use godeep_agent_core::{
 use godeep_editor_core::compute_unified_diff;
 use godeep_index_core::{CodebaseIndexer, SearchHit, SymbolChunk, WorkspaceIndex};
 use godeep_llm_router::LlmRouter;
+use godeep_lsp_client::{
+    format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
+};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -102,6 +105,7 @@ enum UiMessage {
         stderr: String,
         exit_code: i32,
     },
+    Lsp(LspEvent),
 }
 
 /// Launch the native GPU-accelerated GoDeep desktop application.
@@ -174,6 +178,13 @@ pub struct GoDeepApp {
     terminal_output: String,
     terminal_running: bool,
 
+    // LSP diagnostics & Problems drawer (v0.2)
+    lsp: Arc<LspManager>,
+    lsp_doc_versions: HashMap<String, i32>,
+    lsp_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    lsp_servers_ready: Vec<String>,
+    show_problems: bool,
+
     // Agent Composer
     api_key: String,
     auto_apply: bool,
@@ -209,6 +220,7 @@ impl GoDeepApp {
             skills: Vec::new(),
         });
         let checkpoints = CheckpointStore::new(&root).list();
+        let lsp = spawn_lsp_manager(&rt, &tx, cc.egui_ctx.clone(), root.clone());
 
         let mut app = Self {
             rt,
@@ -250,6 +262,11 @@ impl GoDeepApp {
             terminal_output:
                 "Ready. Commands run natively in your workspace shell.\n".to_string(),
             terminal_running: false,
+            lsp,
+            lsp_doc_versions: HashMap::new(),
+            lsp_diagnostics: HashMap::new(),
+            lsp_servers_ready: Vec::new(),
+            show_problems: false,
             api_key: String::new(),
             auto_apply: false,
             ollama_models: Vec::new(),
@@ -296,6 +313,10 @@ impl GoDeepApp {
         self.tabs.clear();
         self.active_tab = None;
         self.pinned_files.clear();
+        self.lsp = spawn_lsp_manager(&self.rt, &self.tx, ctx.clone(), new_root);
+        self.lsp_doc_versions.clear();
+        self.lsp_diagnostics.clear();
+        self.lsp_servers_ready.clear();
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
             self.open_file(p);
@@ -335,13 +356,55 @@ impl GoDeepApp {
         let Ok(content) = fs::read_to_string(&full) else {
             return;
         };
+        let normalized = rel_path.replace('\\', "/");
+        self.notify_lsp_open(&normalized, &content);
         self.tabs.push(EditorTab {
-            path: rel_path.replace('\\', "/"),
+            path: normalized,
             saved_content: content.clone(),
             content,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         self.persist_config();
+    }
+
+    fn notify_lsp_open(&mut self, rel_path: &str, content: &str) {
+        let Ok(full) = resolve_safe_path(&self.root, rel_path) else {
+            return;
+        };
+        let version = self
+            .lsp_doc_versions
+            .entry(rel_path.to_string())
+            .and_modify(|v| *v += 1)
+            .or_insert(1);
+        let ver = *version;
+        let lsp = Arc::clone(&self.lsp);
+        let text = content.to_string();
+        self.rt.spawn(async move {
+            lsp.notify_open(&full, ver, &text).await;
+        });
+    }
+
+    fn notify_lsp_save(&mut self, rel_path: &str, content: &str) {
+        let Ok(full) = resolve_safe_path(&self.root, rel_path) else {
+            return;
+        };
+        let version = self
+            .lsp_doc_versions
+            .entry(rel_path.to_string())
+            .and_modify(|v| *v += 1)
+            .or_insert(1);
+        let ver = *version;
+        let lsp = Arc::clone(&self.lsp);
+        let text = content.to_string();
+        self.rt.spawn(async move {
+            lsp.notify_save(&full, ver, &text).await;
+        });
+    }
+
+    fn all_lsp_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut all: Vec<Diagnostic> = self.lsp_diagnostics.values().flatten().cloned().collect();
+        all.sort_by_key(|d| (d.path.clone(), d.line, d.column));
+        all
     }
 
     fn reload_tab_if_open(&mut self, rel_path: &str) {
@@ -401,6 +464,7 @@ impl GoDeepApp {
         self.checkpoints = CheckpointStore::new(&self.root).list();
         self.refresh_git_async(ctx.clone());
         self.reload_tab_if_open(rel_path);
+        self.notify_lsp_save(&rel_path.replace('\\', "/"), content);
         self.status_banner = format!(
             "Saved {} (+{}/-{})",
             rel_path, diff.insertions, diff.deletions
@@ -896,6 +960,27 @@ impl GoDeepApp {
                     self.terminal_output
                         .push_str(&format!("[exit {exit_code}]\n"));
                 }
+                UiMessage::Lsp(ev) => match ev {
+                    LspEvent::ServerReady {
+                        language_id,
+                        command,
+                    } => {
+                        let label = format!("{language_id}:{command}");
+                        if !self.lsp_servers_ready.contains(&label) {
+                            self.lsp_servers_ready.push(label);
+                        }
+                        self.status_banner = format!("LSP ready ({command})");
+                    }
+                    LspEvent::DiagnosticsUpdated {
+                        path, diagnostics, ..
+                    } => {
+                        if diagnostics.is_empty() {
+                            self.lsp_diagnostics.remove(&path);
+                        } else {
+                            self.lsp_diagnostics.insert(path, diagnostics);
+                        }
+                    }
+                },
             }
         }
     }
@@ -1001,6 +1086,23 @@ impl eframe::App for GoDeepApp {
                         let term_label = format!("Terminal ({}+`)", self.platform.primary_modifier);
                         if ui.selectable_label(self.show_terminal, term_label).clicked() {
                             self.show_terminal = !self.show_terminal;
+                        }
+                        let all_diags = self.all_lsp_diagnostics();
+                        let error_count = all_diags
+                            .iter()
+                            .filter(|d| d.severity == DiagnosticSeverity::Error)
+                            .count();
+                        let prob_color = if error_count > 0 {
+                            RED
+                        } else if !all_diags.is_empty() {
+                            AMBER
+                        } else {
+                            MUTED
+                        };
+                        let prob_label = RichText::new(format!("Problems ({})", all_diags.len()))
+                            .color(prob_color);
+                        if ui.selectable_label(self.show_problems, prob_label).clicked() {
+                            self.show_problems = !self.show_problems;
                         }
                         if ui
                             .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
@@ -1759,6 +1861,112 @@ impl eframe::App for GoDeepApp {
                 });
         }
 
+        if self.show_problems {
+            let all_diags = self.all_lsp_diagnostics();
+            let mut open_diag_path = None;
+            let mut trigger_autofix = false;
+            egui::TopBottomPanel::bottom("problems_drawer")
+                .resizable(true)
+                .default_height(175.0)
+                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("PROBLEMS ({})", all_diags.len()))
+                                .strong()
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        if !self.lsp_servers_ready.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "LSP: {}",
+                                    self.lsp_servers_ready.join(", ")
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(GREEN),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.show_problems = false;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !all_diags.is_empty() && !self.agent_running,
+                                    egui::Button::new(
+                                        RichText::new("Auto-Fix with Agent")
+                                            .color(ACCENT)
+                                            .strong(),
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "Send active LSP diagnostics to GoDeep Agent to propose unified diffs",
+                                )
+                                .clicked()
+                            {
+                                trigger_autofix = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("problems_scroll")
+                        .show(ui, |ui| {
+                            if all_diags.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No LSP diagnostics. Open or save a Rust, Python, TypeScript, Go, or C/C++ file with a language server installed (rust-analyzer, pyright-langserver, typescript-language-server, gopls, clangd).",
+                                    )
+                                    .color(MUTED),
+                                );
+                            }
+                            for d in &all_diags {
+                                let rel = d
+                                    .path
+                                    .strip_prefix(&self.root)
+                                    .unwrap_or(&d.path)
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                let sev_color = match d.severity {
+                                    DiagnosticSeverity::Error => RED,
+                                    DiagnosticSeverity::Warning => AMBER,
+                                    DiagnosticSeverity::Info => ACCENT,
+                                    DiagnosticSeverity::Hint => MUTED,
+                                };
+                                let label = format!(
+                                    "[{}] {}:{}:{}  {}",
+                                    d.severity.as_str(),
+                                    rel,
+                                    d.line,
+                                    d.column,
+                                    d.message
+                                );
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(label)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(sev_color),
+                                    )
+                                    .clicked()
+                                {
+                                    open_diag_path = Some(rel);
+                                }
+                            }
+                        });
+                });
+            if let Some(p) = open_diag_path {
+                self.open_file(&p);
+            }
+            if trigger_autofix {
+                let prompt = format_diagnostics_for_agent(&all_diags, &self.root);
+                self.start_agent_turn(prompt, ctx.clone());
+            }
+        }
+
         if self.show_search_drawer {
             egui::TopBottomPanel::bottom("search_drawer")
                 .resizable(true)
@@ -2138,6 +2346,23 @@ impl eframe::App for GoDeepApp {
                 });
         }
     }
+}
+
+fn spawn_lsp_manager(
+    rt: &Arc<Runtime>,
+    tx: &mpsc::UnboundedSender<UiMessage>,
+    ctx: egui::Context,
+    root: PathBuf,
+) -> Arc<LspManager> {
+    let (lsp_tx, mut lsp_rx) = mpsc::unbounded_channel::<LspEvent>();
+    let ui_tx = tx.clone();
+    rt.spawn(async move {
+        while let Some(ev) = lsp_rx.recv().await {
+            let _ = ui_tx.send(UiMessage::Lsp(ev));
+            ctx.request_repaint();
+        }
+    });
+    Arc::new(LspManager::new(root, Some(lsp_tx)))
 }
 
 fn format_line_numbers(line_count: usize) -> String {

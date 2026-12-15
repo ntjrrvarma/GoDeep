@@ -39,7 +39,7 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 futures-core = "0.3"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "macros", "net", "process", "sync", "time"] }
 
 # Indexing, Diffing, Serialization & Error Handling
 blake3 = "1"
