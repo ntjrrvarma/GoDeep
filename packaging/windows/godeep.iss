@@ -1,5 +1,5 @@
 #define MyAppName "GoDeep"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.7.0"
 #define MyAppPublisher "GoDeep Contributors"
 #define MyAppExeName "godeep.exe"
 
@@ -12,6 +12,8 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\..\LICENSE
+SetupIconFile=..\..\assets\icons\godeep.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=..\..\dist
 OutputBaseFilename=GoDeep-Setup-x64
 Compression=lzma2

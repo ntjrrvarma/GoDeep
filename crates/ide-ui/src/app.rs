@@ -124,13 +124,20 @@ enum UiMessage {
     Dap(DapEvent),
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/godeep-icon-256.png");
+
 /// Launch the native GPU-accelerated GoDeep desktop application.
 pub fn run_desktop(initial_workspace: PathBuf) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_title("GoDeep — Pure-Rust AI IDE");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 620.0])
-            .with_title("GoDeep — Pure-Rust AI IDE"),
+        viewport,
         ..Default::default()
     };
 
@@ -244,6 +251,7 @@ pub struct GoDeepApp {
     available_models: Vec<String>,
     models_status: String,
     models_loading: bool,
+    last_ollama_model: Option<(String, String)>,
     pinned_files: BTreeSet<String>,
     agent_prompt: String,
     agent_running: bool,
@@ -359,6 +367,7 @@ impl GoDeepApp {
             available_models: Vec::new(),
             models_status: String::new(),
             models_loading: false,
+            last_ollama_model: None,
             pinned_files: BTreeSet::new(),
             agent_prompt: String::new(),
             agent_running: false,
@@ -988,6 +997,14 @@ impl GoDeepApp {
 
         self.agent_running = true;
         self.agent_status = "starting...".to_string();
+        if self.config.provider == "ollama" && !self.config.model.trim().is_empty() {
+            let base = if self.config.base_url.trim().is_empty() {
+                "http://127.0.0.1:11434".to_string()
+            } else {
+                self.config.base_url.trim().to_string()
+            };
+            self.last_ollama_model = Some((base, self.config.model.trim().to_string()));
+        }
         self.composer_log.push(ComposerEntry::User(prompt.clone()));
 
         let mut cfg = AgentRunConfig::new(self.config.model.clone());
@@ -1992,6 +2009,27 @@ impl eframe::App for GoDeepApp {
                         .clicked()
                     {
                         should_fetch_models = true;
+                    }
+                    if self.config.provider == "ollama"
+                        && !self.config.model.trim().is_empty()
+                        && ui
+                            .small_button("Unload")
+                            .on_hover_text(
+                                "Immediately unload this Ollama model from RAM/VRAM (keep_alive: 0)",
+                            )
+                            .clicked()
+                    {
+                        let base = if self.config.base_url.trim().is_empty() {
+                            "http://127.0.0.1:11434".to_string()
+                        } else {
+                            self.config.base_url.trim().to_string()
+                        };
+                        let model = self.config.model.trim().to_string();
+                        self.last_ollama_model = None;
+                        self.status_banner = format!("Unloading Ollama model `{model}` from RAM...");
+                        self.rt.spawn(async move {
+                            let _ = LlmRouter::unload_ollama_model(&base, &model).await;
+                        });
                     }
                 });
 
@@ -3759,6 +3797,26 @@ impl eframe::App for GoDeepApp {
                         });
                 });
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Terminate any active terminal command, debugger, MCP servers, and dormant comms.
+        self.stop_terminal_process();
+        self.dap_client = None;
+        self.mcp_registry.shutdown_all();
+        self.comms.deactivate();
+
+        let lsp = Arc::clone(&self.lsp);
+        let ollama_to_unload = self.last_ollama_model.take();
+        self.rt.block_on(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+                lsp.shutdown_all().await;
+                if let Some((base, model)) = ollama_to_unload {
+                    let _ = LlmRouter::unload_ollama_model(&base, &model).await;
+                }
+            })
+            .await;
+        });
     }
 }
 

@@ -36,6 +36,7 @@ jobs:
           cp target/aarch64-apple-darwin/release/godeep "$APP_DIR/Contents/MacOS/godeep"
           chmod +x "$APP_DIR/Contents/MacOS/godeep"
           cp packaging/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          cp assets/icons/GoDeep.icns "$APP_DIR/Contents/Resources/GoDeep.icns"
           cp LICENSE NOTICE "$APP_DIR/Contents/Resources/"
           cp docs/README-INSTALLABLE.md dist/dmg_root/README.md
           {
