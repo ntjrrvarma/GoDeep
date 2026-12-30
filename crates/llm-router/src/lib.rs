@@ -24,6 +24,88 @@ pub use wire::{
 /// Boxed async stream of incremental LLM token chunks.
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + Send>>;
 
+/// Scan Ollama's local `manifests` directory on disk so installed local models
+/// are still discovered even when the Ollama daemon (`127.0.0.1:11434`) is stopped.
+pub fn discover_local_ollama_models_on_disk() -> Vec<String> {
+    let base = std::env::var_os("OLLAMA_MODELS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| std::path::PathBuf::from(h).join(".ollama").join("models"))
+        });
+    let Some(models_root) = base else {
+        return Vec::new();
+    };
+    discover_ollama_models_in_dir(&models_root.join("manifests"))
+}
+
+fn discover_ollama_models_in_dir(manifests_dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(registries) = std::fs::read_dir(manifests_dir) else {
+        return found;
+    };
+    for reg_entry in registries.flatten() {
+        if !reg_entry.path().is_dir() {
+            continue;
+        }
+        let Ok(namespaces) = std::fs::read_dir(reg_entry.path()) else {
+            continue;
+        };
+        for ns_entry in namespaces.flatten() {
+            if !ns_entry.path().is_dir() {
+                continue;
+            }
+            let ns_name = ns_entry.file_name().to_string_lossy().to_string();
+            let Ok(repos) = std::fs::read_dir(ns_entry.path()) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                if !repo_entry.path().is_dir() {
+                    continue;
+                }
+                let repo_name = repo_entry.file_name().to_string_lossy().to_string();
+                let Ok(tags) = std::fs::read_dir(repo_entry.path()) else {
+                    continue;
+                };
+                for tag_entry in tags.flatten() {
+                    if !tag_entry.path().is_file() {
+                        continue;
+                    }
+                    let tag = tag_entry.file_name().to_string_lossy().to_string();
+                    let full = if ns_name == "library" {
+                        format!("{repo_name}:{tag}")
+                    } else {
+                        format!("{ns_name}/{repo_name}:{tag}")
+                    };
+                    if !found.contains(&full) {
+                        found.push(full);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Infer the likely cloud LLM provider from a pasted BYOK API key prefix.
+pub fn detect_provider_from_api_key(key: &str) -> Option<&'static str> {
+    let k = key.trim();
+    if k.len() < 20 {
+        return None;
+    }
+    if k.starts_with("AIza") {
+        Some("gemini")
+    } else if k.starts_with("sk-ant-") {
+        Some("anthropic")
+    } else if k.starts_with("sk-") {
+        Some("openai")
+    } else {
+        None
+    }
+}
+
 /// Async streaming client for local and BYOK LLM providers.
 #[derive(Debug, Clone)]
 pub struct LlmRouter {
@@ -254,5 +336,40 @@ impl LlmRouter {
         };
 
         Ok(Box::pin(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_provider_from_api_key_prefixes_and_scans_ollama_manifests() {
+        assert_eq!(
+            detect_provider_from_api_key("AIzaSyDemoKey1234567890abcdef"),
+            Some("gemini")
+        );
+        assert_eq!(
+            detect_provider_from_api_key("sk-ant-api03-1234567890abcdef"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            detect_provider_from_api_key("sk-proj-1234567890abcdefghij"),
+            Some("openai")
+        );
+        assert_eq!(detect_provider_from_api_key("short"), None);
+
+        let root = std::env::temp_dir().join(format!("godeep_ollama_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let manifest = root
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("qwen3.5");
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(manifest.join("4b"), "{}").unwrap();
+
+        let models = discover_ollama_models_in_dir(&root);
+        assert_eq!(models, vec!["qwen3.5:4b"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

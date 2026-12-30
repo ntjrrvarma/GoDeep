@@ -25,7 +25,9 @@ use godeep_editor_core::{
     resolve_conflict, MergeChoice,
 };
 use godeep_index_core::{CodebaseIndexer, SearchHit, SymbolChunk, WorkspaceIndex};
-use godeep_llm_router::LlmRouter;
+use godeep_llm_router::{
+    detect_provider_from_api_key, discover_local_ollama_models_on_disk, LlmRouter,
+};
 use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
@@ -117,6 +119,7 @@ enum UiMessage {
     ProviderModels {
         provider: String,
         result: Result<Vec<String>, String>,
+        offline_local_models: Vec<String>,
     },
     GitStatus {
         is_repo: bool,
@@ -275,6 +278,10 @@ pub struct GoDeepApp {
 
     // Agent Composer
     api_key: String,
+    last_fetched_key: String,
+    editing_api_key: bool,
+    show_composer_settings: bool,
+    show_skills_drawer: bool,
     auto_apply: bool,
     available_models: Vec<String>,
     models_status: String,
@@ -407,6 +414,10 @@ impl GoDeepApp {
             inbox_new_subject: String::new(),
             inbox_new_details: String::new(),
             api_key: String::new(),
+            last_fetched_key: String::new(),
+            editing_api_key: false,
+            show_composer_settings: false,
+            show_skills_drawer: false,
             auto_apply: false,
             available_models: Vec::new(),
             models_status: String::new(),
@@ -738,11 +749,20 @@ impl GoDeepApp {
         };
 
         self.models_loading = true;
-        self.models_status = format!("Fetching {provider} models...");
+        self.models_status = format!("Checking {provider} models...");
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let result = router.list_models().await.map_err(|e| e.to_string());
-            let _ = tx.send(UiMessage::ProviderModels { provider, result });
+            let offline_local_models = if provider == "ollama" && result.is_err() {
+                discover_local_ollama_models_on_disk()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(UiMessage::ProviderModels {
+                provider,
+                result,
+                offline_local_models,
+            });
             ctx.request_repaint();
         });
     }
@@ -1193,7 +1213,11 @@ impl GoDeepApp {
                         self.reindex_workspace(ctx);
                     }
                 }
-                UiMessage::ProviderModels { provider, result } => {
+                UiMessage::ProviderModels {
+                    provider,
+                    result,
+                    offline_local_models,
+                } => {
                     if provider == self.config.provider {
                         self.models_loading = false;
                         match result {
@@ -1204,6 +1228,7 @@ impl GoDeepApp {
                                     self.persist_config();
                                 }
                                 self.available_models = models;
+                                self.editing_api_key = false;
                                 self.models_status = if count > 0 {
                                     format!("● {count} {provider} model(s) ready")
                                 } else {
@@ -1211,8 +1236,26 @@ impl GoDeepApp {
                                 };
                             }
                             Err(err) => {
-                                self.available_models.clear();
-                                self.models_status = format!("○ {err}");
+                                if provider == "ollama" && !offline_local_models.is_empty() {
+                                    let count = offline_local_models.len();
+                                    if !offline_local_models.contains(&self.config.model) {
+                                        self.config.model = offline_local_models[0].clone();
+                                        self.persist_config();
+                                    }
+                                    self.available_models = offline_local_models;
+                                    self.models_status = format!(
+                                        "○ {count} local model(s) installed (start Ollama to chat)"
+                                    );
+                                } else if provider == "ollama" {
+                                    self.available_models.clear();
+                                    self.models_status =
+                                        "○ Ollama offline — start Ollama or paste a cloud API key"
+                                            .to_string();
+                                } else {
+                                    self.available_models.clear();
+                                    let short_err: String = err.chars().take(90).collect();
+                                    self.models_status = format!("○ {short_err}");
+                                }
                             }
                         }
                     }
@@ -1947,9 +1990,17 @@ impl eframe::App for GoDeepApp {
                         let mut context_rename = None;
                         let mut context_delete = None;
 
+                        let reserve_h = if self.show_outline && self.active_tab.is_some() {
+                            190.0
+                        } else if self.show_skills_drawer {
+                            135.0
+                        } else {
+                            44.0
+                        };
                         egui::ScrollArea::vertical()
                             .id_salt("file_tree_scroll")
-                            .max_height((ui.available_height() - 110.0).max(120.0))
+                            .auto_shrink([false, false])
+                            .max_height((ui.available_height() - reserve_h).max(140.0))
                             .show(ui, |ui| {
                                 if !filter.is_empty() {
                                     for path in &files {
@@ -2021,26 +2072,49 @@ impl eframe::App for GoDeepApp {
                             self.create_target = None;
                         }
 
+                        // Collapsible Rules & Skills accordion (tucked cleanly out of the way)
+                        ui.add_space(4.0);
                         ui.separator();
-                        ui.label(RichText::new("LOADED SKILLS & RULES").size(10.5).color(MUTED));
-                        ui.horizontal_wrapped(|ui| {
-                            for rule in &self.context.rules {
-                                if ui
-                                    .small_button(RichText::new(&rule.name).color(GREEN).monospace())
-                                    .clicked()
-                                {
-                                    self.show_rules_modal = true;
+                        let total_rules_skills =
+                            self.context.rules.len() + self.context.skills.len();
+                        let arrow = if self.show_skills_drawer { "▾" } else { "▸" };
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!(
+                                    "{arrow} RULES & SKILLS ({total_rules_skills})"
+                                ))
+                                .strong()
+                                .size(10.5)
+                                .color(pal.muted),
+                            )
+                            .clicked()
+                        {
+                            self.show_skills_drawer = !self.show_skills_drawer;
+                        }
+                        if self.show_skills_drawer {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for rule in &self.context.rules {
+                                    if ui
+                                        .small_button(
+                                            RichText::new(&rule.name).color(pal.green).monospace(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_rules_modal = true;
+                                    }
                                 }
-                            }
-                            for skill in &self.context.skills {
-                                ui.label(
-                                    RichText::new(&skill.name)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(ACCENT),
-                                );
-                            }
-                        });
+                                for skill in &self.context.skills {
+                                    ui.label(
+                                        RichText::new(&skill.name)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(pal.accent),
+                                    );
+                                }
+                            });
+                        }
 
                         // Symbol Outline for active file (v1.0)
                         if self.show_outline {
@@ -2594,19 +2668,25 @@ impl eframe::App for GoDeepApp {
                 });
                 ui.separator();
 
-                // Provider & Model controls
+                // Clean Provider & Model controls (auto-detects local Ollama & pasted API keys)
                 let mut should_fetch_models = false;
                 let provider_policy_err = self
                     .org_pack
                     .check_provider(&self.config.provider)
                     .err()
                     .map(|e| e.to_string());
+                let is_cloud_byok = matches!(
+                    self.config.provider.as_str(),
+                    "openai" | "anthropic" | "gemini"
+                );
+                let is_custom_endpoint = self.config.provider == "openai_compatible";
+
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("provider_select")
                         .selected_text(&self.config.provider)
-                        .width(125.0)
+                        .width(110.0)
                         .show_ui(ui, |ui| {
-                            for p in ["ollama", "openai_compatible", "openai", "anthropic", "gemini"]
+                            for p in ["ollama", "gemini", "openai", "anthropic", "openai_compatible"]
                             {
                                 let allowed = self.org_pack.check_provider(p).is_ok();
                                 let label = if allowed {
@@ -2624,6 +2704,8 @@ impl eframe::App for GoDeepApp {
                                         .changed()
                                     {
                                         self.available_models.clear();
+                                        self.models_status.clear();
+                                        self.last_fetched_key.clear();
                                         self.persist_config();
                                         should_fetch_models = true;
                                     }
@@ -2634,7 +2716,7 @@ impl eframe::App for GoDeepApp {
                     if !self.available_models.is_empty() {
                         egui::ComboBox::from_id_salt("model_select")
                             .selected_text(&self.config.model)
-                            .width(195.0)
+                            .width(185.0)
                             .show_ui(ui, |ui| {
                                 let models = self.available_models.clone();
                                 for m in models {
@@ -2649,8 +2731,8 @@ impl eframe::App for GoDeepApp {
                     } else if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.config.model)
-                                .desired_width(195.0)
-                                .hint_text("Model name (click ↻ to load)"),
+                                .desired_width(185.0)
+                                .hint_text("Model name..."),
                         )
                         .lost_focus()
                     {
@@ -2659,71 +2741,131 @@ impl eframe::App for GoDeepApp {
 
                     if ui
                         .add_enabled(!self.models_loading, egui::Button::new("↻"))
-                        .on_hover_text("Fetch available models for selected provider & API key")
+                        .on_hover_text("Refresh available models")
                         .clicked()
                     {
                         should_fetch_models = true;
                     }
-                    if self.config.provider == "ollama"
-                        && !self.config.model.trim().is_empty()
-                        && ui
-                            .small_button("Unload")
-                            .on_hover_text(
-                                "Immediately unload this Ollama model from RAM/VRAM (keep_alive: 0)",
-                            )
-                            .clicked()
+                    if ui
+                        .selectable_label(self.show_composer_settings, "⚙")
+                        .on_hover_text("Endpoint & advanced model options")
+                        .clicked()
                     {
-                        let base = if self.config.base_url.trim().is_empty() {
-                            "http://127.0.0.1:11434".to_string()
-                        } else {
-                            self.config.base_url.trim().to_string()
-                        };
-                        let model = self.config.model.trim().to_string();
-                        self.last_ollama_model = None;
-                        self.status_banner = format!("Unloading Ollama model `{model}` from RAM...");
-                        self.rt.spawn(async move {
-                            let _ = LlmRouter::unload_ollama_model(&base, &model).await;
-                        });
+                        self.show_composer_settings = !self.show_composer_settings;
                     }
                 });
 
-                if let Some(err) = &provider_policy_err {
-                    ui.label(
-                        RichText::new(format!("⚠ Org policy: {err}"))
-                            .size(11.0)
-                            .color(RED),
-                    );
-                } else if !self.models_status.is_empty() {
-                    let st_color = if self.models_status.starts_with('●') {
-                        GREEN
-                    } else if self.models_loading {
-                        ACCENT
+                // Compact status line + contextual quick action (Key / Unload)
+                ui.horizontal(|ui| {
+                    if let Some(err) = &provider_policy_err {
+                        ui.label(
+                            RichText::new(format!("⚠ Org policy: {err}"))
+                                .size(11.0)
+                                .color(pal.red),
+                        );
+                    } else if !self.models_status.is_empty() {
+                        let st_color = if self.models_status.starts_with('●') {
+                            pal.green
+                        } else if self.models_loading {
+                            pal.accent
+                        } else {
+                            pal.muted
+                        };
+                        ui.label(RichText::new(&self.models_status).size(11.0).color(st_color));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.config.provider == "ollama"
+                            && !self.config.model.trim().is_empty()
+                            && self.models_status.starts_with('●')
+                            && ui
+                                .small_button("Unload")
+                                .on_hover_text("Unload Ollama model from RAM/VRAM immediately")
+                                .clicked()
+                        {
+                            let base = if self.config.base_url.trim().is_empty() {
+                                "http://127.0.0.1:11434".to_string()
+                            } else {
+                                self.config.base_url.trim().to_string()
+                            };
+                            let model = self.config.model.trim().to_string();
+                            self.last_ollama_model = None;
+                            self.status_banner =
+                                format!("Unloading Ollama model `{model}` from RAM...");
+                            self.rt.spawn(async move {
+                                let _ = LlmRouter::unload_ollama_model(&base, &model).await;
+                            });
+                        }
+                        if (is_cloud_byok || is_custom_endpoint)
+                            && !self.available_models.is_empty()
+                            && !self.editing_api_key
+                            && ui
+                                .small_button("Key")
+                                .on_hover_text("Change API key")
+                                .clicked()
+                        {
+                            self.editing_api_key = true;
+                        }
+                    });
+                });
+
+                // Show API Key box only when needed (cloud BYOK without models yet, or editing/settings)
+                let show_key_box = ((is_cloud_byok || is_custom_endpoint)
+                    && (self.available_models.is_empty() || self.editing_api_key))
+                    || self.show_composer_settings;
+                if show_key_box {
+                    let key_hint = if is_cloud_byok {
+                        format!(
+                            "Paste {} API key (auto-loads models, stays in memory)...",
+                            self.config.provider
+                        )
                     } else {
-                        MUTED
+                        "Paste Gemini / OpenAI / Anthropic key to auto-switch & load models..."
+                            .to_string()
                     };
-                    ui.label(RichText::new(&self.models_status).size(11.0).color(st_color));
+                    let key_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.api_key)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(key_hint),
+                    );
+                    let trimmed_key = self.api_key.trim().to_string();
+                    if key_resp.changed() && trimmed_key.len() >= 20 {
+                        if let Some(detected) = detect_provider_from_api_key(&trimmed_key) {
+                            if detected != self.config.provider
+                                && self.org_pack.check_provider(detected).is_ok()
+                            {
+                                self.config.provider = detected.to_string();
+                                self.available_models.clear();
+                                self.persist_config();
+                            }
+                        }
+                        if trimmed_key != self.last_fetched_key {
+                            self.last_fetched_key = trimmed_key.clone();
+                            should_fetch_models = true;
+                        }
+                    } else if key_resp.lost_focus()
+                        && !trimmed_key.is_empty()
+                        && trimmed_key != self.last_fetched_key
+                    {
+                        self.last_fetched_key = trimmed_key;
+                        should_fetch_models = true;
+                    }
                 }
 
-                let base_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.config.base_url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Optional base URL (e.g. http://127.0.0.1:11434)"),
-                );
-                if base_resp.lost_focus() {
-                    self.persist_config();
+                // Show custom Base URL only for openai_compatible or when ⚙ is expanded
+                if is_custom_endpoint || self.show_composer_settings {
+                    let base_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.config.base_url)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Custom base URL (e.g. http://127.0.0.1:11434)"),
+                    );
+                    if base_resp.lost_focus() {
+                        self.persist_config();
+                        should_fetch_models = true;
+                    }
                 }
-                let key_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.api_key)
-                        .password(true)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("BYOK API key (in memory only — press Enter to load models)"),
-                );
-                if key_resp.lost_focus()
-                    && !self.api_key.trim().is_empty()
-                    && self.available_models.is_empty()
-                {
-                    should_fetch_models = true;
-                }
+
                 if should_fetch_models && provider_policy_err.is_none() {
                     self.fetch_provider_models_async(ctx.clone());
                 }
