@@ -3139,52 +3139,58 @@ impl eframe::App for GoDeepApp {
                     });
                     ui.separator();
 
-                    // Anchor input bar at the bottom and let the output ScrollArea fill all
-                    // remaining vertical height without auto-shrinking, so dragging the panel
-                    // handle up or down smoothly sticks at any chosen height.
-                    let output_height = (ui.available_height() - 34.0).max(64.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("terminal_out_scroll")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(self.terminal_running)
-                        .min_scrolled_height(output_height)
-                        .max_height(output_height)
-                        .show(ui, |ui| {
+                    // Pin the input bar at the bottom edge with `Layout::bottom_up` and let the
+                    // output ScrollArea fill 100% of the remaining rect (`auto_shrink([false, false])`)
+                    // so there is zero per-frame shrink drift and drag-resizing stays rock-solid.
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            let prompt_glyph = if self.terminal_running { "›" } else { "$" };
+                            let prompt_color = if self.terminal_running {
+                                pal.green
+                            } else {
+                                pal.accent
+                            };
                             ui.label(
-                                RichText::new(&self.terminal_output)
+                                RichText::new(prompt_glyph)
                                     .monospace()
-                                    .size(12.0)
-                                    .color(pal.text),
+                                    .color(prompt_color),
                             );
-                        });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let prompt_glyph = if self.terminal_running { "›" } else { "$" };
-                        let prompt_color = if self.terminal_running {
-                            pal.green
-                        } else {
-                            pal.accent
-                        };
-                        ui.label(RichText::new(prompt_glyph).monospace().color(prompt_color));
-                        let hint = if self.terminal_running {
-                            "Program is running — type input and press Enter..."
-                        } else {
-                            "Run shell command (e.g. git status, python test.py)..."
-                        };
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.terminal_input)
-                                .desired_width((ui.available_width() - 68.0).max(100.0))
-                                .hint_text(hint),
-                        );
-                        let btn_label = if self.terminal_running { "Send" } else { "Run" };
-                        let submitted = ui.button(btn_label).clicked()
-                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                        if submitted {
-                            self.submit_terminal_input(ctx.clone());
-                            if self.terminal_running {
-                                resp.request_focus();
+                            let hint = if self.terminal_running {
+                                "Program is running — type input and press Enter..."
+                            } else {
+                                "Run shell command (e.g. git status, python test.py)..."
+                            };
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.terminal_input)
+                                    .desired_width((ui.available_width() - 68.0).max(100.0))
+                                    .hint_text(hint),
+                            );
+                            let btn_label = if self.terminal_running { "Send" } else { "Run" };
+                            let submitted = ui.button(btn_label).clicked()
+                                || (resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if submitted {
+                                self.submit_terminal_input(ctx.clone());
+                                if self.terminal_running {
+                                    resp.request_focus();
+                                }
                             }
-                        }
+                        });
+                        ui.add_space(4.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("terminal_out_scroll")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(self.terminal_running)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&self.terminal_output)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(pal.text),
+                                    );
+                                });
+                        });
                     });
                 });
         }
