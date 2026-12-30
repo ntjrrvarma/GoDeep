@@ -38,6 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
+use crate::icons::{activity_rail_button, ActivityIcon};
 use crate::marketplace::{
     builtin_catalog, install_agent_skill, install_mcp_server, is_binary_on_path,
     is_mcp_server_installed, is_skill_installed, uninstall_agent_skill, uninstall_mcp_server,
@@ -1673,27 +1674,39 @@ impl eframe::App for GoDeepApp {
                 });
             });
 
-        // Left Activity Bar (VS Code-style Icon Rail)
+        // Left Activity Bar (VS Code-style Vector Icon Rail)
         egui::SidePanel::left("activity_bar")
             .resizable(false)
-            .exact_width(44.0)
+            .exact_width(48.0)
             .frame(egui::Frame::default().fill(pal.rail).inner_margin(4))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let rail_items: &[(SidebarTab, &str, &str)] = &[
-                        (SidebarTab::Files, "📁", "Explorer (Ctrl+B)"),
-                        (SidebarTab::Search, "🔍", "Search Workspace"),
-                        (SidebarTab::Git, "⎇", "Source Control"),
-                        (SidebarTab::Checkpoints, "↺", "Undo Checkpoints"),
-                        (SidebarTab::Marketplace, "🧩", "Extensions Marketplace"),
+                    ui.add_space(2.0);
+                    let git_dot = if !self.git_changed.is_empty() {
+                        Some(pal.amber)
+                    } else {
+                        None
+                    };
+                    let rail_items: &[(SidebarTab, ActivityIcon, &str, Option<Color32>)] = &[
+                        (SidebarTab::Files, ActivityIcon::Explorer, "Explorer (Ctrl+B)", None),
+                        (SidebarTab::Search, ActivityIcon::Search, "Search Workspace", None),
+                        (SidebarTab::Git, ActivityIcon::Git, "Source Control", git_dot),
+                        (
+                            SidebarTab::Checkpoints,
+                            ActivityIcon::History,
+                            "Undo Checkpoints",
+                            None,
+                        ),
+                        (
+                            SidebarTab::Marketplace,
+                            ActivityIcon::Extensions,
+                            "Extensions Marketplace",
+                            None,
+                        ),
                     ];
-                    for &(tab, icon, tip) in rail_items {
+                    for &(tab, icon, tip, dot) in rail_items {
                         let active = self.show_sidebar && self.sidebar_tab == tab;
-                        let color = if active { pal.accent } else { pal.muted };
-                        let btn = egui::Button::new(RichText::new(icon).size(16.0).color(color))
-                            .frame(active)
-                            .min_size(egui::vec2(34.0, 32.0));
-                        if ui.add(btn).on_hover_text(tip).clicked() {
+                        if activity_rail_button(ui, icon, active, None, pal, tip, dot).clicked() {
                             if active {
                                 self.show_sidebar = false;
                             } else {
@@ -1708,39 +1721,36 @@ impl eframe::App for GoDeepApp {
                     }
 
                     let dbg_active = self.show_debug_drawer || self.dap_client.is_some();
-                    let dbg_color = if self.dap_client.is_some() {
-                        pal.green
-                    } else if self.show_debug_drawer {
-                        pal.accent
-                    } else {
-                        pal.muted
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("🐞").size(16.0).color(dbg_color))
-                                .frame(dbg_active)
-                                .min_size(egui::vec2(34.0, 32.0)),
-                        )
-                        .on_hover_text("Toggle DAP Debugger")
-                        .clicked()
+                    let dbg_override = self.dap_client.is_some().then_some(pal.green);
+                    let dbg_dot = self.dap_client.is_some().then_some(pal.green);
+                    if activity_rail_button(
+                        ui,
+                        ActivityIcon::Debug,
+                        dbg_active,
+                        dbg_override,
+                        pal,
+                        "Toggle DAP Debugger",
+                        dbg_dot,
+                    )
+                    .clicked()
                     {
                         self.show_debug_drawer = !self.show_debug_drawer;
                     }
 
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        ui.add_space(2.0);
                         let settings_active =
                             self.show_sidebar && self.sidebar_tab == SidebarTab::Settings;
-                        let settings_color = if settings_active { pal.accent } else { pal.muted };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("⚙").size(16.0).color(settings_color),
-                                )
-                                .frame(settings_active)
-                                .min_size(egui::vec2(34.0, 32.0)),
-                            )
-                            .on_hover_text("Settings, Themes & Integrations")
-                            .clicked()
+                        if activity_rail_button(
+                            ui,
+                            ActivityIcon::Settings,
+                            settings_active,
+                            None,
+                            pal,
+                            "Settings, Themes & Integrations",
+                            None,
+                        )
+                        .clicked()
                         {
                             if settings_active {
                                 self.show_sidebar = false;
@@ -2950,12 +2960,14 @@ impl eframe::App for GoDeepApp {
             });
         }
 
-        // Bottom drawer: Search results or Integrated Terminal
+        // Bottom drawer: Integrated Terminal (resizable — preserves dragged height!)
         if self.show_terminal {
             egui::TopBottomPanel::bottom("terminal_drawer")
                 .resizable(true)
-                .default_height(200.0)
-                .frame(egui::Frame::default().fill(BG_CANVAS).inner_margin(8))
+                .default_height(240.0)
+                .min_height(130.0)
+                .max_height(640.0)
+                .frame(egui::Frame::default().fill(pal.canvas).inner_margin(8))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -2965,7 +2977,7 @@ impl eframe::App for GoDeepApp {
                             ))
                             .strong()
                             .size(11.0)
-                            .color(MUTED),
+                            .color(pal.muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Hide").clicked() {
@@ -2976,7 +2988,7 @@ impl eframe::App for GoDeepApp {
                             }
                             if self.terminal_running
                                 && ui
-                                    .small_button(RichText::new("Stop").color(RED).strong())
+                                    .small_button(RichText::new("Stop").color(pal.red).strong())
                                     .clicked()
                             {
                                 self.stop_terminal_process();
@@ -2984,16 +2996,33 @@ impl eframe::App for GoDeepApp {
                         });
                     });
                     ui.separator();
+
+                    // Anchor input bar at the bottom and let the output ScrollArea fill all
+                    // remaining vertical height without auto-shrinking, so dragging the panel
+                    // handle up or down smoothly sticks at any chosen height.
+                    let output_height = (ui.available_height() - 34.0).max(64.0);
                     egui::ScrollArea::vertical()
                         .id_salt("terminal_out_scroll")
+                        .auto_shrink([false, false])
                         .stick_to_bottom(self.terminal_running)
-                        .max_height((ui.available_height() - 34.0).max(60.0))
+                        .min_scrolled_height(output_height)
+                        .max_height(output_height)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&self.terminal_output).monospace().size(12.0));
+                            ui.label(
+                                RichText::new(&self.terminal_output)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(pal.text),
+                            );
                         });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let prompt_glyph = if self.terminal_running { "›" } else { "$" };
-                        let prompt_color = if self.terminal_running { GREEN } else { ACCENT };
+                        let prompt_color = if self.terminal_running {
+                            pal.green
+                        } else {
+                            pal.accent
+                        };
                         ui.label(RichText::new(prompt_glyph).monospace().color(prompt_color));
                         let hint = if self.terminal_running {
                             "Program is running — type input and press Enter..."
@@ -3002,7 +3031,7 @@ impl eframe::App for GoDeepApp {
                         };
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.terminal_input)
-                                .desired_width(ui.available_width() - 68.0)
+                                .desired_width((ui.available_width() - 68.0).max(100.0))
                                 .hint_text(hint),
                         );
                         let btn_label = if self.terminal_running { "Send" } else { "Run" };
