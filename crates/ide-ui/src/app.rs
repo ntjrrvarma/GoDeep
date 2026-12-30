@@ -40,7 +40,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
-use crate::icons::{activity_rail_button, ActivityIcon};
+use crate::icons::{
+    activity_rail_button, paint_chevron, paint_file_glyph, paint_folder_glyph, toolbar_icon_button,
+    ActivityIcon, ToolbarIcon,
+};
 use crate::marketplace::{
     builtin_catalog, install_agent_skill, install_mcp_server, is_binary_on_path,
     is_mcp_server_installed, is_skill_installed, uninstall_agent_skill, uninstall_mcp_server,
@@ -180,7 +183,8 @@ pub struct GoDeepApp {
     show_agent_panel: bool,
     sidebar_tab: SidebarTab,
     file_filter: String,
-    collapsed_dirs: BTreeSet<String>,
+    expanded_dirs: BTreeSet<String>,
+    selected_dir: Option<String>,
     create_target: Option<CreateTarget>,
     create_path_input: String,
     create_input_focus: bool,
@@ -337,7 +341,8 @@ impl GoDeepApp {
             show_agent_panel: true,
             sidebar_tab: SidebarTab::Files,
             file_filter: String::new(),
-            collapsed_dirs: BTreeSet::new(),
+            expanded_dirs: BTreeSet::new(),
+            selected_dir: None,
             create_target: None,
             create_path_input: String::new(),
             create_input_focus: false,
@@ -474,7 +479,8 @@ impl GoDeepApp {
         self.config.recent_workspaces.truncate(6);
         self.theme = ThemeId::from_id(&self.config.theme);
         self.palette = apply_theme(ctx, self.theme);
-        self.collapsed_dirs.clear();
+        self.expanded_dirs.clear();
+        self.selected_dir = None;
         self.index = WorkspaceIndex::build(&new_root).ok();
         self.context = WorkspaceContext::load(&new_root).unwrap_or_else(|_| WorkspaceContext {
             root: new_root.clone(),
@@ -1541,7 +1547,7 @@ impl eframe::App for GoDeepApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or("Workspace");
                     if ui
-                        .button(RichText::new(format!("📂 {ws_name}")).strong().color(pal.text))
+                        .button(RichText::new(format!("{ws_name}  ▾")).strong().color(pal.text))
                         .on_hover_text(format!(
                             "Current workspace: {}\nClick to open another folder",
                             self.root.display()
@@ -1551,23 +1557,28 @@ impl eframe::App for GoDeepApp {
                         self.browse_workspace_async(ctx.clone());
                     }
 
-                    if ui
-                        .small_button("↻")
-                        .on_hover_text("Reindex workspace files & symbols")
-                        .clicked()
+                    if toolbar_icon_button(
+                        ui,
+                        ToolbarIcon::Refresh,
+                        pal,
+                        "Reindex workspace files & symbols",
+                    )
+                    .clicked()
                     {
                         self.reindex_workspace(ctx);
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     let palette_label = format!(
-                        "🔍  Search files or run commands... ({}+Shift+P)",
+                        "Search files or run commands...   ({}+Shift+P)",
                         self.platform.primary_modifier
                     );
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(palette_label).color(pal.muted))
-                                .min_size(egui::vec2(290.0, 24.0)),
+                            egui::Button::new(
+                                RichText::new(palette_label).size(12.0).color(pal.muted),
+                            )
+                            .min_size(egui::vec2(300.0, 24.0)),
                         )
                         .on_hover_text("Open Command Palette (Ctrl/Cmd+Shift+P)")
                         .clicked()
@@ -1846,23 +1857,113 @@ impl eframe::App for GoDeepApp {
 
                     match self.sidebar_tab {
                     SidebarTab::Files => {
+                        let all_indexed_files: Vec<String> = self
+                            .index
+                            .as_ref()
+                            .map(|idx| {
+                                idx.list_files()
+                                    .into_iter()
+                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        // Clean VS Code-style Explorer action toolbar
                         ui.horizontal(|ui| {
-                            if ui
-                                .small_button(RichText::new("+ File").color(GREEN).strong())
-                                .on_hover_text(format!("Create a new file ({}+N)", self.platform.primary_modifier))
-                                .clicked()
-                            {
-                                self.create_target = Some(CreateTarget::File);
-                                self.create_input_focus = true;
-                            }
-                            if ui
-                                .small_button("+ Folder")
-                                .on_hover_text("Create a new folder")
-                                .clicked()
-                            {
-                                self.create_target = Some(CreateTarget::Folder);
-                                self.create_input_focus = true;
-                            }
+                            let ws_title = self
+                                .root
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("WORKSPACE")
+                                .to_ascii_uppercase();
+                            ui.label(
+                                RichText::new(ws_title)
+                                    .strong()
+                                    .size(11.0)
+                                    .color(pal.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if toolbar_icon_button(
+                                        ui,
+                                        ToolbarIcon::CollapseAll,
+                                        pal,
+                                        "Collapse all folders",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.expanded_dirs.clear();
+                                    }
+
+                                    let expand_tip = match &self.selected_dir {
+                                        Some(dir) => {
+                                            format!("Expand `{dir}` (and subfolders)")
+                                        }
+                                        None => "Expand all folders".to_string(),
+                                    };
+                                    if toolbar_icon_button(
+                                        ui,
+                                        ToolbarIcon::ExpandTree,
+                                        pal,
+                                        &expand_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(dir) = self.selected_dir.clone() {
+                                            self.expanded_dirs.insert(dir.clone());
+                                            let prefix = format!("{dir}/");
+                                            for d in collect_all_dir_keys(&all_indexed_files) {
+                                                if d.starts_with(&prefix) {
+                                                    self.expanded_dirs.insert(d);
+                                                }
+                                            }
+                                        } else {
+                                            for d in collect_all_dir_keys(&all_indexed_files) {
+                                                self.expanded_dirs.insert(d);
+                                            }
+                                        }
+                                    }
+
+                                    if toolbar_icon_button(
+                                        ui,
+                                        ToolbarIcon::NewFolder,
+                                        pal,
+                                        "New Folder",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.create_target = Some(CreateTarget::Folder);
+                                        self.create_path_input = self
+                                            .selected_dir
+                                            .as_ref()
+                                            .map(|d| format!("{d}/"))
+                                            .unwrap_or_default();
+                                        self.create_input_focus = true;
+                                    }
+
+                                    let new_file_tip = format!(
+                                        "New File ({}+N)",
+                                        self.platform.primary_modifier
+                                    );
+                                    if toolbar_icon_button(
+                                        ui,
+                                        ToolbarIcon::NewFile,
+                                        pal,
+                                        &new_file_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.create_target = Some(CreateTarget::File);
+                                        self.create_path_input = self
+                                            .selected_dir
+                                            .as_ref()
+                                            .map(|d| format!("{d}/"))
+                                            .unwrap_or_default();
+                                        self.create_input_focus = true;
+                                    }
+                                },
+                            );
                         });
 
                         if let Some(target) = self.create_target {
@@ -1994,6 +2095,7 @@ impl eframe::App for GoDeepApp {
                         let mut context_rename = None;
                         let mut context_delete = None;
 
+                        let mut context_new_in_dir: Option<(CreateTarget, String)> = None;
                         let reserve_h = if self.show_outline && self.active_tab.is_some() {
                             190.0
                         } else if self.show_skills_drawer {
@@ -2012,7 +2114,7 @@ impl eframe::App for GoDeepApp {
                                             active_path.as_deref() == Some(path.as_str());
                                         let resp = ui.selectable_label(
                                             selected,
-                                            RichText::new(path).monospace().size(12.0),
+                                            RichText::new(path).size(12.0),
                                         );
                                         if resp.clicked() {
                                             clicked_path = Some(path.clone());
@@ -2032,7 +2134,7 @@ impl eframe::App for GoDeepApp {
                                                 ui.close_menu();
                                             }
                                             if ui
-                                                .button(RichText::new("Delete").color(RED))
+                                                .button(RichText::new("Delete").color(pal.red))
                                                 .clicked()
                                             {
                                                 context_delete = Some(path.clone());
@@ -2048,15 +2150,25 @@ impl eframe::App for GoDeepApp {
                                         "",
                                         0,
                                         active_path.as_deref(),
-                                        &mut self.collapsed_dirs,
+                                        &mut self.expanded_dirs,
+                                        &mut self.selected_dir,
                                         pal,
                                         &mut clicked_path,
                                         &mut context_pin,
                                         &mut context_rename,
                                         &mut context_delete,
+                                        &mut context_new_in_dir,
                                     );
                                 }
                             });
+
+                        if let Some((target, dir)) = context_new_in_dir {
+                            self.expanded_dirs.insert(dir.clone());
+                            self.selected_dir = Some(dir.clone());
+                            self.create_target = Some(target);
+                            self.create_path_input = format!("{dir}/");
+                            self.create_input_focus = true;
+                        }
 
                         if let Some(p) = clicked_path {
                             self.open_file(&p);
@@ -5255,21 +5367,42 @@ fn build_file_tree(paths: &[String]) -> FileTreeNode {
     root
 }
 
-fn file_badge_color(name: &str, pal: ThemePalette) -> (&'static str, Color32) {
+fn collect_all_dir_keys(paths: &[String]) -> Vec<String> {
+    let mut dirs = BTreeSet::new();
+    for rel in paths {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            continue;
+        }
+        let mut acc = String::new();
+        for seg in &parts[..parts.len() - 1] {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            dirs.insert(acc.clone());
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+fn file_accent_color(name: &str, pal: ThemePalette) -> Color32 {
     let ext = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        "rs" => ("rs", Color32::from_rgb(249, 115, 22)),
-        "py" => ("py", pal.accent),
-        "ts" | "tsx" => ("ts", pal.accent),
-        "js" | "jsx" => ("js", pal.amber),
-        "toml" | "yaml" | "yml" => ("cfg", pal.green),
-        "json" => ("jsn", pal.amber),
-        "md" => ("md", pal.muted),
-        _ => ("·", pal.muted),
+        "rs" => Color32::from_rgb(249, 115, 22),
+        "py" => Color32::from_rgb(56, 189, 248),
+        "ts" | "tsx" => Color32::from_rgb(59, 130, 246),
+        "js" | "jsx" | "mjs" | "cjs" => pal.amber,
+        "go" => Color32::from_rgb(34, 211, 238),
+        "toml" | "yaml" | "yml" => pal.green,
+        "json" => pal.amber,
+        "css" | "scss" | "html" => Color32::from_rgb(192, 132, 252),
+        "md" => Color32::from_rgb(148, 163, 184),
+        _ => pal.muted,
     }
 }
 
@@ -5280,14 +5413,18 @@ fn render_file_tree(
     prefix: &str,
     depth: usize,
     active_path: Option<&str>,
-    collapsed_dirs: &mut BTreeSet<String>,
+    expanded_dirs: &mut BTreeSet<String>,
+    selected_dir: &mut Option<String>,
     pal: ThemePalette,
     clicked_path: &mut Option<String>,
     context_pin: &mut Option<String>,
     context_rename: &mut Option<String>,
     context_delete: &mut Option<String>,
+    context_new_in_dir: &mut Option<(CreateTarget, String)>,
 ) {
-    let indent = (depth as f32) * 12.0;
+    let indent_step = 14.0_f32;
+    let row_height = 22.0_f32;
+    let indent = (depth as f32) * indent_step;
 
     for (dir_name, child) in &node.dirs {
         let dir_key = if prefix.is_empty() {
@@ -5295,76 +5432,192 @@ fn render_file_tree(
         } else {
             format!("{prefix}/{dir_name}")
         };
-        let is_collapsed = collapsed_dirs.contains(&dir_key);
-        let arrow = if is_collapsed { "▸" } else { "▾" };
-        ui.horizontal(|ui| {
-            ui.add_space(indent);
-            let label = RichText::new(format!("{arrow} {dir_name}"))
-                .monospace()
-                .size(12.0)
-                .color(pal.text);
-            if ui.selectable_label(false, label).clicked() {
-                if is_collapsed {
-                    collapsed_dirs.remove(&dir_key);
+        let is_expanded = expanded_dirs.contains(&dir_key);
+        let is_selected = selected_dir.as_deref() == Some(dir_key.as_str());
+
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::click(),
+        );
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            if is_selected {
+                let bg = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    28,
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+            } else if resp.hovered() {
+                let bg = Color32::from_rgba_unmultiplied(
+                    pal.text.r(),
+                    pal.text.g(),
+                    pal.text.b(),
+                    14,
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+            }
+
+            // Subtle vertical indent guide lines
+            for lvl in 0..depth {
+                let gx = rect.left() + 8.0 + (lvl as f32) * indent_step;
+                painter.line_segment(
+                    [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+                    egui::Stroke::new(1.0_f32, pal.border),
+                );
+            }
+
+            let chev_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 8.0 + indent, rect.center().y),
+                egui::vec2(10.0, 10.0),
+            );
+            paint_chevron(painter, chev_rect, is_expanded, pal.muted);
+
+            let folder_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 23.0 + indent, rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            let folder_color = if is_expanded || is_selected {
+                pal.accent
+            } else {
+                pal.muted
+            };
+            paint_folder_glyph(painter, folder_rect, is_expanded, folder_color);
+
+            painter.text(
+                egui::pos2(rect.left() + 34.0 + indent, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                dir_name,
+                egui::FontId::proportional(12.5),
+                pal.text,
+            );
+        }
+
+        if resp.clicked() {
+            *selected_dir = Some(dir_key.clone());
+            if is_expanded {
+                expanded_dirs.remove(&dir_key);
+            } else {
+                expanded_dirs.insert(dir_key.clone());
+            }
+        }
+        resp.context_menu(|ui| {
+            if ui
+                .button(if is_expanded { "Collapse" } else { "Expand" })
+                .clicked()
+            {
+                *selected_dir = Some(dir_key.clone());
+                if is_expanded {
+                    expanded_dirs.remove(&dir_key);
                 } else {
-                    collapsed_dirs.insert(dir_key.clone());
+                    expanded_dirs.insert(dir_key.clone());
                 }
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("New File Here...").clicked() {
+                *context_new_in_dir = Some((CreateTarget::File, dir_key.clone()));
+                ui.close_menu();
+            }
+            if ui.button("New Folder Here...").clicked() {
+                *context_new_in_dir = Some((CreateTarget::Folder, dir_key.clone()));
+                ui.close_menu();
             }
         });
-        if !is_collapsed {
+
+        if is_expanded {
             render_file_tree(
                 ui,
                 child,
                 &dir_key,
                 depth + 1,
                 active_path,
-                collapsed_dirs,
+                expanded_dirs,
+                selected_dir,
                 pal,
                 clicked_path,
                 context_pin,
                 context_rename,
                 context_delete,
+                context_new_in_dir,
             );
         }
     }
 
     for (file_name, full_path) in &node.files {
         let selected = active_path == Some(full_path.as_str());
-        let (badge, badge_color) = file_badge_color(file_name, pal);
-        ui.horizontal(|ui| {
-            ui.add_space(indent + 8.0);
-            ui.label(
-                RichText::new(format!("{badge:>3}"))
-                    .monospace()
-                    .size(10.0)
-                    .color(badge_color),
-            );
-            let resp = ui.selectable_label(
-                selected,
-                RichText::new(file_name).monospace().size(12.0),
-            );
-            if resp.clicked() {
-                *clicked_path = Some(full_path.clone());
+        let accent = file_accent_color(file_name, pal);
+
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::click(),
+        );
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            if selected {
+                let bg = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    34,
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+            } else if resp.hovered() {
+                let bg = Color32::from_rgba_unmultiplied(
+                    pal.text.r(),
+                    pal.text.g(),
+                    pal.text.b(),
+                    14,
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
             }
-            resp.context_menu(|ui| {
-                if ui.button("Open").clicked() {
-                    *clicked_path = Some(full_path.clone());
-                    ui.close_menu();
-                }
-                if ui.button("Pin to Agent (@file)").clicked() {
-                    *context_pin = Some(full_path.clone());
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Rename...").clicked() {
-                    *context_rename = Some(full_path.clone());
-                    ui.close_menu();
-                }
-                if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
-                    *context_delete = Some(full_path.clone());
-                    ui.close_menu();
-                }
-            });
+
+            // Subtle vertical indent guide lines
+            for lvl in 0..depth {
+                let gx = rect.left() + 8.0 + (lvl as f32) * indent_step;
+                painter.line_segment(
+                    [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+                    egui::Stroke::new(1.0_f32, pal.border),
+                );
+            }
+
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 20.0 + indent, rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            paint_file_glyph(painter, icon_rect, accent, pal.muted);
+
+            painter.text(
+                egui::pos2(rect.left() + 32.0 + indent, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                file_name,
+                egui::FontId::proportional(12.5),
+                pal.text,
+            );
+        }
+
+        if resp.clicked() {
+            *clicked_path = Some(full_path.clone());
+        }
+        resp.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                *clicked_path = Some(full_path.clone());
+                ui.close_menu();
+            }
+            if ui.button("Pin to Agent (@file)").clicked() {
+                *context_pin = Some(full_path.clone());
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Rename...").clicked() {
+                *context_rename = Some(full_path.clone());
+                ui.close_menu();
+            }
+            if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
+                *context_delete = Some(full_path.clone());
+                ui.close_menu();
+            }
         });
     }
 }
