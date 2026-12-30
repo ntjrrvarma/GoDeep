@@ -232,6 +232,7 @@ pub struct GoDeepApp {
 
     // Integrated interactive terminal
     show_terminal: bool,
+    terminal_height: f32,
     terminal_input: String,
     terminal_output: String,
     terminal_running: bool,
@@ -393,6 +394,7 @@ impl GoDeepApp {
             search_hits: Vec::new(),
             search_symbols: Vec::new(),
             show_terminal: false,
+            terminal_height: 220.0,
             terminal_input: String::new(),
             terminal_output:
                 "Ready. Commands & interactive stdin run directly inside this IDE terminal.\n"
@@ -3242,15 +3244,58 @@ impl eframe::App for GoDeepApp {
             });
         }
 
-        // Bottom drawer: Integrated Terminal (resizable — preserves dragged height!)
+        // Bottom drawer: Integrated Terminal with explicit height & drag splitter.
+        // Using `exact_height` + our own top drag bar guarantees zero upward/downward
+        // height drift across repaints or mouse movement.
         if self.show_terminal {
+            let max_term_h = (ctx.screen_rect().height() * 0.72).max(180.0);
+            self.terminal_height = self.terminal_height.clamp(120.0, max_term_h);
+
             egui::TopBottomPanel::bottom("terminal_drawer")
-                .resizable(true)
-                .default_height(240.0)
-                .min_height(130.0)
-                .max_height(640.0)
-                .frame(egui::Frame::default().fill(pal.canvas).inner_margin(8))
+                .resizable(false)
+                .exact_height(self.terminal_height)
+                .frame(
+                    egui::Frame::default()
+                        .fill(pal.canvas)
+                        .inner_margin(egui::Margin {
+                            left: 8,
+                            right: 8,
+                            top: 0,
+                            bottom: 8,
+                        }),
+                )
                 .show(ctx, |ui| {
+                    // VS Code-style top drag-resize handle
+                    let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 6.0),
+                        egui::Sense::drag(),
+                    );
+                    let active_drag = handle_resp.dragged();
+                    if handle_resp.hovered() || active_drag {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if active_drag {
+                        self.terminal_height = (self.terminal_height - handle_resp.drag_delta().y)
+                            .clamp(120.0, max_term_h);
+                    }
+                    let line_color = if active_drag || handle_resp.hovered() {
+                        pal.accent
+                    } else {
+                        pal.border
+                    };
+                    let line_thick = if active_drag || handle_resp.hovered() {
+                        2.0_f32
+                    } else {
+                        1.0_f32
+                    };
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(handle_rect.left() - 8.0, handle_rect.top() + 1.0),
+                            egui::pos2(handle_rect.right() + 8.0, handle_rect.top() + 1.0),
+                        ],
+                        egui::Stroke::new(line_thick, line_color),
+                    );
+
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
