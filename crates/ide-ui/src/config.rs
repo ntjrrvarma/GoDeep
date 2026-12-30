@@ -20,8 +20,18 @@ pub struct WorkspaceConfig {
     pub base_url: String,
     #[serde(default)]
     pub allow_check_commands: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub show_enterprise_features: bool,
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
     #[serde(default)]
     pub open_tabs: Vec<String>,
+}
+
+fn default_theme() -> String {
+    "obsidian".to_string()
 }
 
 fn default_provider() -> String {
@@ -39,6 +49,9 @@ impl Default for WorkspaceConfig {
             model: default_model(),
             base_url: String::new(),
             allow_check_commands: false,
+            theme: default_theme(),
+            show_enterprise_features: false,
+            recent_workspaces: Vec::new(),
             open_tabs: Vec::new(),
         }
     }
@@ -164,6 +177,7 @@ mod tests {
             base_url: String::new(),
             allow_check_commands: true,
             open_tabs: vec!["Cargo.toml".into()],
+            ..WorkspaceConfig::default()
         };
         custom.save(&root).expect("config saves");
 

@@ -4,7 +4,7 @@
 //! execution remain inside the headless workspace crates; this module renders
 //! state at 60 FPS and dispatches async work to a background Tokio runtime.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
 use crate::platform::{self, PlatformInfo};
+use crate::theme::{apply_theme, ThemeId, ThemePalette};
 
 const BG_CANVAS: Color32 = Color32::from_rgb(12, 14, 18);
 const BG_PANEL: Color32 = Color32::from_rgb(19, 23, 32);
@@ -52,8 +53,10 @@ const MUTED: Color32 = Color32::from_rgb(139, 149, 167);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
     Files,
+    Search,
     Git,
     Checkpoints,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +159,8 @@ pub struct GoDeepApp {
     rx: mpsc::UnboundedReceiver<UiMessage>,
 
     platform: PlatformInfo,
+    theme: ThemeId,
+    palette: ThemePalette,
     root: PathBuf,
     root_input: String,
     index: Option<WorkspaceIndex>,
@@ -163,9 +168,12 @@ pub struct GoDeepApp {
     config: WorkspaceConfig,
     status_banner: String,
 
-    // Sidebar
+    // Layout & Sidebar
+    show_sidebar: bool,
+    show_agent_panel: bool,
     sidebar_tab: SidebarTab,
     file_filter: String,
+    collapsed_dirs: BTreeSet<String>,
     create_target: Option<CreateTarget>,
     create_path_input: String,
     create_input_focus: bool,
@@ -178,15 +186,22 @@ pub struct GoDeepApp {
     checkpoints: Vec<CheckpointRecord>,
     show_rules_modal: bool,
 
-    // Quick Open (Cmd/Ctrl+P)
+    // Quick Open (Cmd/Ctrl+P) & Command Palette (Cmd/Ctrl+Shift+P)
     show_quick_open: bool,
     quick_open_query: String,
     quick_open_selected: usize,
     quick_open_focus: bool,
+    show_command_palette: bool,
+    command_palette_query: String,
+    command_palette_focus: bool,
 
-    // Multi-tab editor + inline edit
+    // Multi-tab editor, Find/Replace (Cmd/Ctrl+F) & inline edit
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
+    show_find_bar: bool,
+    find_query: String,
+    replace_query: String,
+    find_focus: bool,
     show_inline_bar: bool,
     inline_prompt: String,
 
@@ -261,8 +276,6 @@ pub struct GoDeepApp {
 
 impl GoDeepApp {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
-        apply_obsidian_theme(&cc.egui_ctx);
-
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -273,6 +286,8 @@ impl GoDeepApp {
 
         let platform = platform::detect_platform();
         let config = WorkspaceConfig::load(&root);
+        let theme = ThemeId::from_id(&config.theme);
+        let palette = apply_theme(&cc.egui_ctx, theme);
         let index = WorkspaceIndex::build(&root).ok();
         let context = WorkspaceContext::load(&root).unwrap_or_else(|_| WorkspaceContext {
             root: root.clone(),
@@ -293,14 +308,19 @@ impl GoDeepApp {
             tx,
             rx,
             platform,
+            theme,
+            palette,
             root_input: root.display().to_string(),
             root: root.clone(),
             index,
             context,
             config: config.clone(),
             status_banner: "Ready".to_string(),
+            show_sidebar: true,
+            show_agent_panel: true,
             sidebar_tab: SidebarTab::Files,
             file_filter: String::new(),
+            collapsed_dirs: BTreeSet::new(),
             create_target: None,
             create_path_input: String::new(),
             create_input_focus: false,
@@ -316,8 +336,15 @@ impl GoDeepApp {
             quick_open_query: String::new(),
             quick_open_selected: 0,
             quick_open_focus: false,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            command_palette_focus: false,
             tabs: Vec::new(),
             active_tab: None,
+            show_find_bar: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            find_focus: false,
             show_inline_bar: false,
             inline_prompt: String::new(),
             search_query: String::new(),
@@ -388,7 +415,16 @@ impl GoDeepApp {
 
     fn persist_config(&mut self) {
         self.config.open_tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
+        self.config.theme = self.theme.id().to_string();
         let _ = self.config.save(&self.root);
+    }
+
+    fn set_theme(&mut self, theme: ThemeId, ctx: &egui::Context) {
+        self.theme = theme;
+        self.palette = apply_theme(ctx, theme);
+        self.config.theme = theme.id().to_string();
+        self.persist_config();
+        self.status_banner = format!("Switched theme to {}", theme.label());
     }
 
     fn switch_workspace(&mut self, new_root: PathBuf, ctx: &egui::Context) {
@@ -396,9 +432,24 @@ impl GoDeepApp {
             self.status_banner = format!("Directory not found: {}", new_root.display());
             return;
         }
+        let prev_root_str = self.root.display().to_string();
+        let mut recent = self.config.recent_workspaces.clone();
+        if !prev_root_str.is_empty() && !recent.contains(&prev_root_str) {
+            recent.insert(0, prev_root_str);
+            recent.truncate(6);
+        }
         self.root = new_root.clone();
         self.root_input = new_root.display().to_string();
         self.config = WorkspaceConfig::load(&new_root);
+        for r in recent {
+            if !self.config.recent_workspaces.contains(&r) {
+                self.config.recent_workspaces.push(r);
+            }
+        }
+        self.config.recent_workspaces.truncate(6);
+        self.theme = ThemeId::from_id(&self.config.theme);
+        self.palette = apply_theme(ctx, self.theme);
+        self.collapsed_dirs.clear();
         self.index = WorkspaceIndex::build(&new_root).ok();
         self.context = WorkspaceContext::load(&new_root).unwrap_or_else(|_| WorkspaceContext {
             root: new_root.clone(),
@@ -1348,7 +1399,14 @@ impl GoDeepApp {
         let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let inline_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I));
         let new_file_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
-        let quick_open_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P));
+        let cmd_palette_pressed = ctx.input(|i| {
+            i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::P)
+        });
+        let quick_open_pressed = ctx.input(|i| {
+            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)
+        });
+        let find_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        let sidebar_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::B));
         let term_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Backtick));
         let run_pressed = ctx.input(|i| i.key_pressed(egui::Key::F5));
 
@@ -1359,9 +1417,17 @@ impl GoDeepApp {
             self.show_inline_bar = !self.show_inline_bar;
         }
         if new_file_pressed {
+            self.show_sidebar = true;
             self.sidebar_tab = SidebarTab::Files;
             self.create_target = Some(CreateTarget::File);
             self.create_input_focus = true;
+        }
+        if cmd_palette_pressed {
+            self.show_command_palette = !self.show_command_palette;
+            if self.show_command_palette {
+                self.command_palette_query.clear();
+                self.command_palette_focus = true;
+            }
         }
         if quick_open_pressed {
             self.show_quick_open = !self.show_quick_open;
@@ -1370,6 +1436,15 @@ impl GoDeepApp {
                 self.quick_open_selected = 0;
                 self.quick_open_focus = true;
             }
+        }
+        if find_pressed && self.active_tab.is_some() {
+            self.show_find_bar = !self.show_find_bar;
+            if self.show_find_bar {
+                self.find_focus = true;
+            }
+        }
+        if sidebar_pressed {
+            self.show_sidebar = !self.show_sidebar;
         }
         if term_pressed {
             self.show_terminal = !self.show_terminal;
@@ -1385,167 +1460,147 @@ impl eframe::App for GoDeepApp {
         self.drain_messages(ctx);
         self.handle_shortcuts(ctx);
 
-        // Top command bar
+        let pal = self.palette;
+
+        // Slim VS Code / Zed-style Top Command Bar
         egui::TopBottomPanel::top("top_bar")
-            .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+            .frame(egui::Frame::default().fill(pal.panel).inner_margin(6))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("GoDeep").strong().size(15.0).color(Color32::WHITE));
+                    ui.label(RichText::new("GoDeep").strong().size(14.5).color(pal.accent));
                     ui.separator();
 
-                    let root_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.root_input)
-                            .desired_width(240.0)
-                            .hint_text("Workspace directory..."),
-                    );
-                    if ui.button("Open").clicked()
-                        || (root_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        let p = PathBuf::from(self.root_input.trim());
-                        self.switch_workspace(p, ctx);
-                    }
-
+                    let ws_name = self
+                        .root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Workspace");
                     if ui
-                        .button("Browse...")
-                        .on_hover_text("Open folder using native OS directory picker")
+                        .button(RichText::new(format!("📂 {ws_name}")).strong().color(pal.text))
+                        .on_hover_text(format!(
+                            "Current workspace: {}\nClick to open another folder",
+                            self.root.display()
+                        ))
                         .clicked()
                     {
                         self.browse_workspace_async(ctx.clone());
                     }
 
-                    if ui.button("Reindex").clicked() {
+                    if ui
+                        .small_button("↻")
+                        .on_hover_text("Reindex workspace files & symbols")
+                        .clicked()
+                    {
                         self.reindex_workspace(ctx);
                     }
 
-                    ui.separator();
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(220.0)
-                            .hint_text("Search code & symbols..."),
+                    ui.add_space(12.0);
+                    let palette_label = format!(
+                        "🔍  Search files or run commands... ({}+Shift+P)",
+                        self.platform.primary_modifier
                     );
-                    if ui.button("Search").clicked()
-                        || (search_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        self.run_search();
-                    }
-
-                    let qo_label = format!("Quick Open ({}+P)", self.platform.primary_modifier);
                     if ui
-                        .button(qo_label)
-                        .on_hover_text("Fuzzy find and open any file in workspace")
+                        .add(
+                            egui::Button::new(RichText::new(palette_label).color(pal.muted))
+                                .min_size(egui::vec2(290.0, 24.0)),
+                        )
+                        .on_hover_text("Open Command Palette (Ctrl/Cmd+Shift+P)")
                         .clicked()
                     {
-                        self.show_quick_open = true;
-                        self.quick_open_query.clear();
-                        self.quick_open_selected = 0;
-                        self.quick_open_focus = true;
+                        self.show_command_palette = true;
+                        self.command_palette_query.clear();
+                        self.command_palette_focus = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ai_color = if self.show_agent_panel { pal.accent } else { pal.muted };
+                        if ui
+                            .selectable_label(
+                                self.show_agent_panel,
+                                RichText::new("✦ AI").color(ai_color).strong(),
+                            )
+                            .on_hover_text("Toggle AI Agent Composer panel")
+                            .clicked()
+                        {
+                            self.show_agent_panel = !self.show_agent_panel;
+                        }
+
                         let term_label = format!("Terminal ({}+`)", self.platform.primary_modifier);
                         if ui.selectable_label(self.show_terminal, term_label).clicked() {
                             self.show_terminal = !self.show_terminal;
                         }
-                        let dbg_color = if self.dap_client.is_some() { GREEN } else { MUTED };
-                        if ui
-                            .selectable_label(
-                                self.show_debug_drawer,
-                                RichText::new("Debug").color(dbg_color),
-                            )
-                            .on_hover_text("Toggle DAP Debugger drawer (lldb-dap, debugpy, dlv)")
-                            .clicked()
-                        {
-                            self.show_debug_drawer = !self.show_debug_drawer;
-                        }
+
                         let all_diags = self.all_lsp_diagnostics();
                         let error_count = all_diags
                             .iter()
                             .filter(|d| d.severity == DiagnosticSeverity::Error)
                             .count();
                         let prob_color = if error_count > 0 {
-                            RED
+                            pal.red
                         } else if !all_diags.is_empty() {
-                            AMBER
+                            pal.amber
                         } else {
-                            MUTED
+                            pal.muted
                         };
                         let prob_label = RichText::new(format!("Problems ({})", all_diags.len()))
                             .color(prob_color);
                         if ui.selectable_label(self.show_problems, prob_label).clicked() {
                             self.show_problems = !self.show_problems;
                         }
-                        let mcp_tools_count = self.mcp_status.tools.len();
-                        let mcp_color = if mcp_tools_count > 0 { ACCENT } else { MUTED };
-                        let mcp_label =
-                            RichText::new(format!("MCP ({mcp_tools_count})")).color(mcp_color);
-                        if ui
-                            .selectable_label(self.show_mcp_modal, mcp_label)
-                            .on_hover_text("Inspect connected .mcp.json servers and tools")
-                            .clicked()
-                        {
-                            self.show_mcp_modal = !self.show_mcp_modal;
-                        }
-                        let org_color = if self.org_pack.policy.is_some() {
-                            GREEN
-                        } else {
-                            MUTED
-                        };
-                        if ui
-                            .selectable_label(
-                                self.show_org_modal,
-                                RichText::new("Org").color(org_color),
-                            )
-                            .on_hover_text("Organization Pack (org-pack.toml), OIDC SSO & Offline Seat License")
-                            .clicked()
-                        {
-                            self.show_org_modal = !self.show_org_modal;
-                        }
-                        let team_color = if self.comms.is_dormant() { MUTED } else { GREEN };
-                        if ui
-                            .selectable_label(
-                                self.show_team_modal,
-                                RichText::new("Team").color(team_color),
-                            )
-                            .on_hover_text("Dormant-until-invoked Team Chat (Matrix) & LiveKit Huddles")
-                            .clicked()
-                        {
-                            self.show_team_modal = !self.show_team_modal;
-                        }
-                        let inbox_unresolved = self.work_inbox.unresolved_count();
-                        let inbox_color = if self.work_inbox.urgent_unresolved_count() > 0 {
-                            RED
-                        } else if inbox_unresolved > 0 {
-                            AMBER
-                        } else {
-                            MUTED
-                        };
-                        if ui
-                            .selectable_label(
-                                self.show_inbox_modal,
-                                RichText::new(format!("Inbox ({inbox_unresolved})"))
-                                    .color(inbox_color),
-                            )
-                            .on_hover_text("Actionable Work Inbox — 1-click triage to GoDeep Agent")
-                            .clicked()
-                        {
-                            self.show_inbox_modal = !self.show_inbox_modal;
-                        }
-                        if ui
-                            .button(RichText::new("Karpathy Rules Active").color(GREEN).strong())
-                            .clicked()
-                        {
-                            self.show_rules_modal = true;
-                        }
-                        if let Some(idx) = &self.index {
-                            ui.label(
-                                RichText::new(format!(
-                                    "blake3:{}",
-                                    &idx.root_hash().to_hex()[..10]
-                                ))
-                                .monospace()
-                                .color(MUTED),
-                            );
+
+                        // Enterprise modules stay hidden by default (Full Core IDE first).
+                        // Users can opt in via Settings -> Enterprise Features or Command Palette.
+                        if self.config.show_enterprise_features {
+                            ui.separator();
+                            let org_color = if self.org_pack.policy.is_some() {
+                                pal.green
+                            } else {
+                                pal.muted
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.show_org_modal,
+                                    RichText::new("Org").color(org_color),
+                                )
+                                .on_hover_text("Organization Pack (org-pack.toml) & Seat License")
+                                .clicked()
+                            {
+                                self.show_org_modal = !self.show_org_modal;
+                            }
+                            let team_color = if self.comms.is_dormant() {
+                                pal.muted
+                            } else {
+                                pal.green
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.show_team_modal,
+                                    RichText::new("Team").color(team_color),
+                                )
+                                .on_hover_text("Dormant-until-invoked Team Chat & LiveKit Huddles")
+                                .clicked()
+                            {
+                                self.show_team_modal = !self.show_team_modal;
+                            }
+                            let inbox_unresolved = self.work_inbox.unresolved_count();
+                            let inbox_color = if self.work_inbox.urgent_unresolved_count() > 0 {
+                                pal.red
+                            } else if inbox_unresolved > 0 {
+                                pal.amber
+                            } else {
+                                pal.muted
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.show_inbox_modal,
+                                    RichText::new(format!("Inbox ({inbox_unresolved})"))
+                                        .color(inbox_color),
+                                )
+                                .on_hover_text("Actionable Work Inbox")
+                                .clicked()
+                            {
+                                self.show_inbox_modal = !self.show_inbox_modal;
+                            }
                         }
                     });
                 });
@@ -1553,10 +1608,24 @@ impl eframe::App for GoDeepApp {
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar")
-            .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(5))
+            .frame(egui::Frame::default().fill(pal.panel).inner_margin(5))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.status_banner).monospace().size(11.5).color(MUTED));
+                    if self.git_is_repo && !self.git_branch.is_empty() {
+                        ui.label(
+                            RichText::new(format!("⎇ {}", self.git_branch))
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.accent),
+                        );
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(&self.status_banner)
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let counts = self.index.as_ref().map_or_else(
                             || "no index".to_string(),
@@ -1564,46 +1633,133 @@ impl eframe::App for GoDeepApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{}/{} · {} · {} skills · {}",
+                                "{} · {}/{} · {}",
+                                self.theme.label(),
                                 self.platform.os,
                                 self.platform.arch,
-                                self.platform.default_shell,
-                                self.context.skills.len(),
                                 counts
                             ))
                             .monospace()
                             .size(11.5)
-                            .color(MUTED),
+                            .color(pal.muted),
                         );
                     });
                 });
             });
 
-        // Left sidebar: Files | Git | Undo Checkpoints
-        egui::SidePanel::left("left_sidebar")
-            .default_width(260.0)
-            .min_width(200.0)
-            .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+        // Left Activity Bar (VS Code-style Icon Rail)
+        egui::SidePanel::left("activity_bar")
+            .resizable(false)
+            .exact_width(44.0)
+            .frame(egui::Frame::default().fill(pal.rail).inner_margin(4))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Files, "Files");
-                    let git_label = if self.git_is_repo {
-                        format!("Git ({})", self.git_changed.len())
+                ui.vertical_centered(|ui| {
+                    let rail_items: &[(SidebarTab, &str, &str)] = &[
+                        (SidebarTab::Files, "📁", "Explorer (Ctrl+B)"),
+                        (SidebarTab::Search, "🔍", "Search Workspace"),
+                        (SidebarTab::Git, "⎇", "Source Control"),
+                        (SidebarTab::Checkpoints, "↺", "Undo Checkpoints"),
+                    ];
+                    for &(tab, icon, tip) in rail_items {
+                        let active = self.show_sidebar && self.sidebar_tab == tab;
+                        let color = if active { pal.accent } else { pal.muted };
+                        let btn = egui::Button::new(RichText::new(icon).size(16.0).color(color))
+                            .frame(active)
+                            .min_size(egui::vec2(34.0, 32.0));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            if active {
+                                self.show_sidebar = false;
+                            } else {
+                                self.show_sidebar = true;
+                                self.sidebar_tab = tab;
+                                if tab == SidebarTab::Git {
+                                    self.refresh_git_async(ctx.clone());
+                                }
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    let dbg_active = self.show_debug_drawer || self.dap_client.is_some();
+                    let dbg_color = if self.dap_client.is_some() {
+                        pal.green
+                    } else if self.show_debug_drawer {
+                        pal.accent
                     } else {
-                        "Git".to_string()
+                        pal.muted
                     };
                     if ui
-                        .selectable_value(&mut self.sidebar_tab, SidebarTab::Git, git_label)
+                        .add(
+                            egui::Button::new(RichText::new("🐞").size(16.0).color(dbg_color))
+                                .frame(dbg_active)
+                                .min_size(egui::vec2(34.0, 32.0)),
+                        )
+                        .on_hover_text("Toggle DAP Debugger")
                         .clicked()
                     {
-                        self.refresh_git_async(ctx.clone());
+                        self.show_debug_drawer = !self.show_debug_drawer;
                     }
-                    let cp_label = format!("Undo ({})", self.checkpoints.len());
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Checkpoints, cp_label);
-                });
-                ui.separator();
 
-                match self.sidebar_tab {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        let settings_active =
+                            self.show_sidebar && self.sidebar_tab == SidebarTab::Settings;
+                        let settings_color = if settings_active { pal.accent } else { pal.muted };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("⚙").size(16.0).color(settings_color),
+                                )
+                                .frame(settings_active)
+                                .min_size(egui::vec2(34.0, 32.0)),
+                            )
+                            .on_hover_text("Settings, Themes & Integrations")
+                            .clicked()
+                        {
+                            if settings_active {
+                                self.show_sidebar = false;
+                            } else {
+                                self.show_sidebar = true;
+                                self.sidebar_tab = SidebarTab::Settings;
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Collapsible Left Sidebar: Explorer | Search | Git | Undo | Settings
+        if self.show_sidebar {
+            egui::SidePanel::left("left_sidebar")
+                .default_width(260.0)
+                .min_width(200.0)
+                .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
+                .show(ctx, |ui| {
+                    let section_title = match self.sidebar_tab {
+                        SidebarTab::Files => "EXPLORER",
+                        SidebarTab::Search => "SEARCH",
+                        SidebarTab::Git => "SOURCE CONTROL",
+                        SidebarTab::Checkpoints => "UNDO CHECKPOINTS",
+                        SidebarTab::Settings => "SETTINGS",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(section_title)
+                                .strong()
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide sidebar (Ctrl+B)")
+                                .clicked()
+                            {
+                                self.show_sidebar = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    match self.sidebar_tab {
                     SidebarTab::Files => {
                         ui.horizontal(|ui| {
                             if ui
@@ -1757,37 +1913,55 @@ impl eframe::App for GoDeepApp {
                             .id_salt("file_tree_scroll")
                             .max_height((ui.available_height() - 110.0).max(120.0))
                             .show(ui, |ui| {
-                                for path in &files {
-                                    let selected = active_path.as_deref() == Some(path.as_str());
-                                    let resp = ui.selectable_label(
-                                        selected,
-                                        RichText::new(path).monospace().size(12.0),
-                                    );
-                                    if resp.clicked() {
-                                        clicked_path = Some(path.clone());
-                                    }
-                                    resp.context_menu(|ui| {
-                                        if ui.button("Open").clicked() {
+                                if !filter.is_empty() {
+                                    for path in &files {
+                                        let selected =
+                                            active_path.as_deref() == Some(path.as_str());
+                                        let resp = ui.selectable_label(
+                                            selected,
+                                            RichText::new(path).monospace().size(12.0),
+                                        );
+                                        if resp.clicked() {
                                             clicked_path = Some(path.clone());
-                                            ui.close_menu();
                                         }
-                                        if ui.button("Pin to Agent (@file)").clicked() {
-                                            context_pin = Some(path.clone());
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Rename...").clicked() {
-                                            context_rename = Some(path.clone());
-                                            ui.close_menu();
-                                        }
-                                        if ui
-                                            .button(RichText::new("Delete").color(RED))
-                                            .clicked()
-                                        {
-                                            context_delete = Some(path.clone());
-                                            ui.close_menu();
-                                        }
-                                    });
+                                        resp.context_menu(|ui| {
+                                            if ui.button("Open").clicked() {
+                                                clicked_path = Some(path.clone());
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Pin to Agent (@file)").clicked() {
+                                                context_pin = Some(path.clone());
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Rename...").clicked() {
+                                                context_rename = Some(path.clone());
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button(RichText::new("Delete").color(RED))
+                                                .clicked()
+                                            {
+                                                context_delete = Some(path.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    let tree = build_file_tree(&files);
+                                    render_file_tree(
+                                        ui,
+                                        &tree,
+                                        "",
+                                        0,
+                                        active_path.as_deref(),
+                                        &mut self.collapsed_dirs,
+                                        pal,
+                                        &mut clicked_path,
+                                        &mut context_pin,
+                                        &mut context_rename,
+                                        &mut context_delete,
+                                    );
                                 }
                             });
 
@@ -1877,6 +2051,145 @@ impl eframe::App for GoDeepApp {
                         }
                     }
 
+                    SidebarTab::Search => {
+                        let search_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Search code & symbols..."),
+                        );
+                        if ui.button("Search").clicked()
+                            || (search_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            self.run_search();
+                            self.show_search_drawer = false;
+                        }
+                        ui.separator();
+                        let mut open_hit_path = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_search_scroll")
+                            .show(ui, |ui| {
+                                if self.search_symbols.is_empty() && self.search_hits.is_empty() {
+                                    ui.label(
+                                        RichText::new("Enter a query above to search symbols and text across the workspace.")
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    );
+                                }
+                                for sym in &self.search_symbols {
+                                    let label = format!(
+                                        "ƒ {} ({}:{})",
+                                        sym.symbol_name,
+                                        sym.path.display(),
+                                        sym.start_line
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new(label)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(pal.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_hit_path =
+                                            Some(sym.path.to_string_lossy().replace('\\', "/"));
+                                    }
+                                }
+                                for hit in &self.search_hits {
+                                    let label = format!(
+                                        "{}:{}  {}",
+                                        hit.path.display(),
+                                        hit.line,
+                                        hit.preview.trim()
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new(label).monospace().size(11.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_hit_path =
+                                            Some(hit.path.to_string_lossy().replace('\\', "/"));
+                                    }
+                                }
+                            });
+                        if let Some(p) = open_hit_path {
+                            self.open_file(&p);
+                        }
+                    }
+
+                    SidebarTab::Settings => {
+                        ui.label(RichText::new("APPEARANCE").strong().size(11.0).color(pal.muted));
+                        ui.add_space(4.0);
+                        let mut selected_theme = self.theme;
+                        egui::ComboBox::from_id_salt("theme_select")
+                            .selected_text(selected_theme.label())
+                            .width(f32::INFINITY)
+                            .show_ui(ui, |ui| {
+                                for &t in ThemeId::ALL {
+                                    ui.selectable_value(&mut selected_theme, t, t.label());
+                                }
+                            });
+                        if selected_theme != self.theme {
+                            self.set_theme(selected_theme, ctx);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.label(RichText::new("WORKSPACE TOOLS").strong().size(11.0).color(pal.muted));
+                        ui.add_space(4.0);
+                        let mcp_count = self.mcp_status.tools.len();
+                        if ui
+                            .button(format!("MCP Servers & Tools ({mcp_count})"))
+                            .clicked()
+                        {
+                            self.show_mcp_modal = true;
+                        }
+                        if ui.button("Active Engineering Rules").clicked() {
+                            self.show_rules_modal = true;
+                        }
+                        if ui.button("Reindex Workspace").clicked() {
+                            self.reindex_workspace(ctx);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new("ENTERPRISE / TEAM MODULES")
+                                .strong()
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.show_enterprise_features,
+                                "Show Org, Team Chat & Work Inbox",
+                            )
+                            .on_hover_text(
+                                "Hidden by default for solo IDE focus. Enable to surface Org Pack, Matrix/LiveKit Team Chat, and Work Inbox in the top bar.",
+                            )
+                            .changed()
+                        {
+                            self.persist_config();
+                        }
+                        if self.config.show_enterprise_features {
+                            ui.add_space(4.0);
+                            if ui.small_button("Open Organization Pack").clicked() {
+                                self.show_org_modal = true;
+                            }
+                            if ui.small_button("Open Team Chat & Huddles").clicked() {
+                                self.show_team_modal = true;
+                            }
+                            if ui.small_button("Open Actionable Work Inbox").clicked() {
+                                self.show_inbox_modal = true;
+                            }
+                        }
+                    }
+
                     SidebarTab::Checkpoints => {
                         let mut restore_id = None;
                         egui::ScrollArea::vertical()
@@ -1925,13 +2238,15 @@ impl eframe::App for GoDeepApp {
                     }
                 }
             });
+        }
 
-        // Right panel: Live Streaming AI Agent Composer
-        egui::SidePanel::right("agent_panel")
-            .default_width(400.0)
-            .min_width(300.0)
-            .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
-            .show(ctx, |ui| {
+        // Right panel: Live Streaming AI Agent Composer (toggleable)
+        if self.show_agent_panel {
+            egui::SidePanel::right("agent_panel")
+                .default_width(400.0)
+                .min_width(300.0)
+                .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
+                .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("AGENT COMPOSER").strong().size(11.5).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2304,6 +2619,7 @@ impl eframe::App for GoDeepApp {
                     });
                 });
             });
+        }
 
         // Bottom drawer: Search results or Integrated Terminal
         if self.show_terminal {
@@ -2719,7 +3035,7 @@ impl eframe::App for GoDeepApp {
 
         // Center multi-tab code editor
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(BG_CANVAS).inner_margin(8))
+            .frame(egui::Frame::default().fill(pal.canvas).inner_margin(8))
             .show(ctx, |ui| {
                 // Tab bar
                 let mut switch_to = None;
@@ -2859,6 +3175,111 @@ impl eframe::App for GoDeepApp {
 
                 ui.separator();
 
+                // Breadcrumbs & In-File Find/Replace Bar (Ctrl/Cmd+F)
+                if let Some(idx) = self.active_tab {
+                    if let Some(tab) = self.tabs.get(idx) {
+                        let crumbs = tab.path.split('/').collect::<Vec<_>>().join("  ›  ");
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(crumbs)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let find_lbl =
+                                    format!("Find ({}+F)", self.platform.primary_modifier);
+                                if ui
+                                    .selectable_label(
+                                        self.show_find_bar,
+                                        RichText::new(find_lbl).size(11.0).color(pal.muted),
+                                    )
+                                    .clicked()
+                                {
+                                    self.show_find_bar = !self.show_find_bar;
+                                    if self.show_find_bar {
+                                        self.find_focus = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+
+                if self.show_find_bar {
+                    if let Some(idx) = self.active_tab {
+                        if let Some(tab) = self.tabs.get_mut(idx) {
+                            let match_count = if self.find_query.is_empty() {
+                                0
+                            } else {
+                                tab.content.matches(&self.find_query).count()
+                            };
+                            egui::Frame::group(ui.style())
+                                .fill(pal.card)
+                                .inner_margin(6)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let find_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.find_query)
+                                                .desired_width(180.0)
+                                                .hint_text("Find in file..."),
+                                        );
+                                        if self.find_focus {
+                                            find_resp.request_focus();
+                                            self.find_focus = false;
+                                        }
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.replace_query)
+                                                .desired_width(160.0)
+                                                .hint_text("Replace with..."),
+                                        );
+                                        let count_color = if match_count > 0 {
+                                            pal.green
+                                        } else {
+                                            pal.muted
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{match_count} match(es)"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(count_color),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                match_count > 0,
+                                                egui::Button::new("Replace"),
+                                            )
+                                            .clicked()
+                                        {
+                                            tab.content = tab.content.replacen(
+                                                &self.find_query,
+                                                &self.replace_query,
+                                                1,
+                                            );
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                match_count > 0,
+                                                egui::Button::new("Replace All"),
+                                            )
+                                            .clicked()
+                                        {
+                                            tab.content = tab
+                                                .content
+                                                .replace(&self.find_query, &self.replace_query);
+                                        }
+                                        if ui.small_button("×").clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                        {
+                                            self.show_find_bar = false;
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+                }
+
                 if let Some(idx) = self.active_tab {
                     if let Some(tab) = self.tabs.get_mut(idx) {
                         let ext = Path::new(&tab.path)
@@ -2908,16 +3329,235 @@ impl eframe::App for GoDeepApp {
                             });
                     }
                 } else {
-                    ui.centered_and_justified(|ui| {
+                    let mut open_recent: Option<PathBuf> = None;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(70.0);
+                        ui.label(RichText::new("GoDeep").strong().size(34.0).color(pal.accent));
                         ui.label(
-                            RichText::new(
-                                "Select a file from the left tree to edit, or ask GoDeep Agent on the right.",
-                            )
-                            .color(MUTED),
+                            RichText::new("Pure-Rust, GPU-Accelerated AI IDE")
+                                .size(13.5)
+                                .color(pal.muted),
                         );
+                        ui.add_space(22.0);
+                        egui::Frame::group(ui.style())
+                            .fill(pal.card)
+                            .inner_margin(16)
+                            .show(ui, |ui| {
+                                ui.set_width(380.0);
+                                ui.label(
+                                    RichText::new("START").strong().size(11.0).color(pal.muted),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(
+                                            RichText::new("📂 Open Folder...")
+                                                .color(pal.accent)
+                                                .strong(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.browse_workspace_async(ctx.clone());
+                                    }
+                                    if ui.button("📄 New File").clicked() {
+                                        self.show_sidebar = true;
+                                        self.sidebar_tab = SidebarTab::Files;
+                                        self.create_target = Some(CreateTarget::File);
+                                        self.create_input_focus = true;
+                                    }
+                                    if ui.button("⌘ Command Palette").clicked() {
+                                        self.show_command_palette = true;
+                                        self.command_palette_query.clear();
+                                        self.command_palette_focus = true;
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("SHORTCUTS")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.muted),
+                                );
+                                ui.add_space(4.0);
+                                let m = &self.platform.primary_modifier;
+                                for (k, desc) in [
+                                    (format!("{m}+P"), "Quick Open file"),
+                                    (format!("{m}+Shift+P"), "Command Palette"),
+                                    (format!("{m}+F"), "Find & Replace in file"),
+                                    (format!("{m}+B"), "Toggle Explorer sidebar"),
+                                    (format!("{m}+`"), "Toggle integrated terminal"),
+                                    ("F5".to_string(), "Run active file"),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{k:<12}"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(pal.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(desc).size(11.5).color(pal.muted),
+                                        );
+                                    });
+                                }
+
+                                if !self.config.recent_workspaces.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("RECENT WORKSPACES")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    for recent in &self.config.recent_workspaces {
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                RichText::new(recent)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(pal.text),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_recent = Some(PathBuf::from(recent));
+                                        }
+                                    }
+                                }
+                            });
                     });
+                    if let Some(path) = open_recent {
+                        self.switch_workspace(path, ctx);
+                    }
                 }
             });
+
+        // Command Palette modal (Cmd/Ctrl+Shift+P)
+        if self.show_command_palette {
+            let mut close_cp = false;
+            let mut run_action: Option<&'static str> = None;
+            let commands: &[(&'static str, &'static str)] = &[
+                ("open_folder", "Workspace: Open Folder..."),
+                ("new_file", "File: New File (Ctrl+N)"),
+                ("quick_open", "File: Quick Open (Ctrl+P)"),
+                ("find_in_file", "Edit: Find & Replace in Active File (Ctrl+F)"),
+                ("toggle_sidebar", "View: Toggle Explorer Sidebar (Ctrl+B)"),
+                ("toggle_agent", "View: Toggle AI Agent Composer"),
+                ("toggle_terminal", "View: Toggle Integrated Terminal (Ctrl+`)"),
+                ("toggle_debug", "Debug: Toggle DAP Debugger Drawer"),
+                ("toggle_problems", "View: Toggle Problems / LSP Diagnostics"),
+                ("reindex", "Workspace: Reindex Files & Symbols"),
+                ("theme_obsidian", "Theme: Switch to Obsidian Dark"),
+                ("theme_tokyo", "Theme: Switch to Tokyo Night"),
+                ("theme_catppuccin", "Theme: Switch to Catppuccin Mocha"),
+                ("theme_light", "Theme: Switch to Clean Light"),
+                ("open_mcp", "MCP: Inspect Connected Servers & Tools"),
+                ("open_rules", "Rules: View Active Engineering Rules"),
+                ("toggle_enterprise", "Settings: Toggle Enterprise Modules (Org / Team / Inbox)"),
+                ("open_org", "Enterprise: Open Organization Pack & Seat License"),
+                ("open_team", "Enterprise: Open Dormant Team Chat & LiveKit Huddles"),
+                ("open_inbox", "Enterprise: Open Actionable Work Inbox"),
+            ];
+            let q = self.command_palette_query.trim().to_ascii_lowercase();
+            let filtered: Vec<(&'static str, &'static str)> = commands
+                .iter()
+                .copied()
+                .filter(|(_, label)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
+                .collect();
+
+            let mut modal_open = true;
+            egui::Window::new("Command Palette")
+                .open(&mut modal_open)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
+                .collapsible(false)
+                .resizable(false)
+                .default_width(540.0)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.command_palette_query)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Type a command (theme, terminal, open, MCP...)"),
+                    );
+                    if self.command_palette_focus {
+                        resp.request_focus();
+                        self.command_palette_focus = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_cp = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some((id, _)) = filtered.first() {
+                            run_action = Some(*id);
+                            close_cp = true;
+                        }
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("command_palette_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (id, label) in &filtered {
+                                if ui
+                                    .selectable_label(false, RichText::new(*label).size(12.5))
+                                    .clicked()
+                                {
+                                    run_action = Some(*id);
+                                    close_cp = true;
+                                }
+                            }
+                        });
+                });
+            if !modal_open || close_cp {
+                self.show_command_palette = false;
+            }
+            if let Some(action) = run_action {
+                match action {
+                    "open_folder" => self.browse_workspace_async(ctx.clone()),
+                    "new_file" => {
+                        self.show_sidebar = true;
+                        self.sidebar_tab = SidebarTab::Files;
+                        self.create_target = Some(CreateTarget::File);
+                        self.create_input_focus = true;
+                    }
+                    "quick_open" => {
+                        self.show_quick_open = true;
+                        self.quick_open_query.clear();
+                        self.quick_open_selected = 0;
+                        self.quick_open_focus = true;
+                    }
+                    "find_in_file" => {
+                        if self.active_tab.is_some() {
+                            self.show_find_bar = true;
+                            self.find_focus = true;
+                        }
+                    }
+                    "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
+                    "toggle_agent" => self.show_agent_panel = !self.show_agent_panel,
+                    "toggle_terminal" => self.show_terminal = !self.show_terminal,
+                    "toggle_debug" => self.show_debug_drawer = !self.show_debug_drawer,
+                    "toggle_problems" => self.show_problems = !self.show_problems,
+                    "reindex" => self.reindex_workspace(ctx),
+                    "theme_obsidian" => self.set_theme(ThemeId::Obsidian, ctx),
+                    "theme_tokyo" => self.set_theme(ThemeId::TokyoNight, ctx),
+                    "theme_catppuccin" => self.set_theme(ThemeId::CatppuccinMocha, ctx),
+                    "theme_light" => self.set_theme(ThemeId::CleanLight, ctx),
+                    "open_mcp" => self.show_mcp_modal = true,
+                    "open_rules" => self.show_rules_modal = true,
+                    "toggle_enterprise" => {
+                        self.config.show_enterprise_features =
+                            !self.config.show_enterprise_features;
+                        self.persist_config();
+                    }
+                    "open_org" => self.show_org_modal = true,
+                    "open_team" => self.show_team_modal = true,
+                    "open_inbox" => self.show_inbox_modal = true,
+                    _ => {}
+                }
+            }
+        }
 
         // Fuzzy Quick Open modal (Cmd/Ctrl+P)
         if self.show_quick_open {
@@ -3912,14 +4552,141 @@ fn configure_no_window(cmd: &mut Command) {
     }
 }
 
-fn apply_obsidian_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_PANEL;
-    visuals.extreme_bg_color = BG_CANVAS;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 60);
-    visuals.hyperlink_color = ACCENT;
-    ctx.set_visuals(visuals);
+#[derive(Default)]
+struct FileTreeNode {
+    dirs: BTreeMap<String, FileTreeNode>,
+    files: Vec<(String, String)>, // (display_name, full_rel_path)
+}
+
+fn build_file_tree(paths: &[String]) -> FileTreeNode {
+    let mut root = FileTreeNode::default();
+    for rel in paths {
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mut node = &mut root;
+        for dir in &parts[..parts.len() - 1] {
+            node = node.dirs.entry((*dir).to_string()).or_default();
+        }
+        let name = (*parts.last().unwrap_or(&"")).to_string();
+        node.files.push((name, rel.clone()));
+    }
+    root
+}
+
+fn file_badge_color(name: &str, pal: ThemePalette) -> (&'static str, Color32) {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => ("rs", Color32::from_rgb(249, 115, 22)),
+        "py" => ("py", pal.accent),
+        "ts" | "tsx" => ("ts", pal.accent),
+        "js" | "jsx" => ("js", pal.amber),
+        "toml" | "yaml" | "yml" => ("cfg", pal.green),
+        "json" => ("jsn", pal.amber),
+        "md" => ("md", pal.muted),
+        _ => ("·", pal.muted),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_file_tree(
+    ui: &mut egui::Ui,
+    node: &FileTreeNode,
+    prefix: &str,
+    depth: usize,
+    active_path: Option<&str>,
+    collapsed_dirs: &mut BTreeSet<String>,
+    pal: ThemePalette,
+    clicked_path: &mut Option<String>,
+    context_pin: &mut Option<String>,
+    context_rename: &mut Option<String>,
+    context_delete: &mut Option<String>,
+) {
+    let indent = (depth as f32) * 12.0;
+
+    for (dir_name, child) in &node.dirs {
+        let dir_key = if prefix.is_empty() {
+            dir_name.clone()
+        } else {
+            format!("{prefix}/{dir_name}")
+        };
+        let is_collapsed = collapsed_dirs.contains(&dir_key);
+        let arrow = if is_collapsed { "▸" } else { "▾" };
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            let label = RichText::new(format!("{arrow} {dir_name}"))
+                .monospace()
+                .size(12.0)
+                .color(pal.text);
+            if ui.selectable_label(false, label).clicked() {
+                if is_collapsed {
+                    collapsed_dirs.remove(&dir_key);
+                } else {
+                    collapsed_dirs.insert(dir_key.clone());
+                }
+            }
+        });
+        if !is_collapsed {
+            render_file_tree(
+                ui,
+                child,
+                &dir_key,
+                depth + 1,
+                active_path,
+                collapsed_dirs,
+                pal,
+                clicked_path,
+                context_pin,
+                context_rename,
+                context_delete,
+            );
+        }
+    }
+
+    for (file_name, full_path) in &node.files {
+        let selected = active_path == Some(full_path.as_str());
+        let (badge, badge_color) = file_badge_color(file_name, pal);
+        ui.horizontal(|ui| {
+            ui.add_space(indent + 8.0);
+            ui.label(
+                RichText::new(format!("{badge:>3}"))
+                    .monospace()
+                    .size(10.0)
+                    .color(badge_color),
+            );
+            let resp = ui.selectable_label(
+                selected,
+                RichText::new(file_name).monospace().size(12.0),
+            );
+            if resp.clicked() {
+                *clicked_path = Some(full_path.clone());
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Open").clicked() {
+                    *clicked_path = Some(full_path.clone());
+                    ui.close_menu();
+                }
+                if ui.button("Pin to Agent (@file)").clicked() {
+                    *context_pin = Some(full_path.clone());
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Rename...").clicked() {
+                    *context_rename = Some(full_path.clone());
+                    ui.close_menu();
+                }
+                if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
+                    *context_delete = Some(full_path.clone());
+                    ui.close_menu();
+                }
+            });
+        });
+    }
 }
 
 #[cfg(test)]

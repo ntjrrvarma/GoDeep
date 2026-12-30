@@ -8,6 +8,7 @@ pub mod config;
 pub mod dap;
 pub mod platform;
 pub mod syntax;
+pub mod theme;
 
 /// Top-level panels hosted by the GoDeep native desktop workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
