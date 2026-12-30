@@ -21,6 +21,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::checkpoint::CheckpointStore;
+use crate::public_apis::{probe_public_api, PublicApisCatalog};
 use crate::skill_loader::WorkspaceContext;
 
 const CHECK_CMD_TIMEOUT_SECS: u64 = 45;
@@ -98,6 +99,7 @@ pub struct AgentRunConfig {
     pub max_steps: usize,
     pub auto_apply_edits: bool,
     pub allow_check_commands: bool,
+    pub enable_public_apis_tools: bool,
     pub temperature: Option<f32>,
     pub active_context: Option<ActiveFileContext>,
     pub pinned_files: Vec<String>,
@@ -111,6 +113,7 @@ impl AgentRunConfig {
             max_steps: 6,
             auto_apply_edits: false,
             allow_check_commands: false,
+            enable_public_apis_tools: false,
             temperature: Some(0.2),
             active_context: None,
             pinned_files: Vec::new(),
@@ -231,7 +234,14 @@ pub fn is_allowed_check_command(command: &str) -> bool {
 fn is_known_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "list_files" | "read_file" | "search_code" | "find_symbols" | "propose_edit" | "run_check"
+        "list_files"
+            | "read_file"
+            | "search_code"
+            | "find_symbols"
+            | "propose_edit"
+            | "run_check"
+            | "search_public_apis"
+            | "probe_api"
     ) || name.starts_with("mcp.")
 }
 
@@ -469,6 +479,15 @@ pub fn build_react_system_prompt_with_tools(
     allow_check_commands: bool,
     mcp_tools: &[ToolDescriptor],
 ) -> String {
+    build_react_system_prompt_full(context, allow_check_commands, false, mcp_tools)
+}
+
+fn build_react_system_prompt_full(
+    context: &WorkspaceContext,
+    allow_check_commands: bool,
+    enable_public_apis_tools: bool,
+    mcp_tools: &[ToolDescriptor],
+) -> String {
     let mut prompt = String::from(
         "You are GoDeep, a fast native Rust AI coding agent.\n\
          You can inspect or edit the workspace by emitting a single fenced JSON tool block:\n\
@@ -489,6 +508,13 @@ pub fn build_react_system_prompt_with_tools(
     if allow_check_commands {
         prompt.push_str(
             "- run_check: {\"command\": string} (safe allowlisted build/test commands like `cargo test`, `cargo clippy`, `npm test`, `pytest`, `go test` to verify your changes before finishing)\n",
+        );
+    }
+
+    if enable_public_apis_tools {
+        prompt.push_str(
+            "- search_public_apis: {\"query\": string, \"category\"?: string, \"no_auth_only\"?: bool, \"limit\"?: number} (searches the local cached `public-apis/public-apis` catalog for free REST APIs)\n\
+             - probe_api: {\"url\": string} (safe read-only HTTPS GET probe to verify an endpoint is live and inspect its real JSON schema before writing client code)\n",
         );
     }
 
@@ -582,9 +608,10 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
         .map(|r| r.cached_tools())
         .unwrap_or_default();
     let mut messages = vec![
-        Message::system(build_react_system_prompt_with_tools(
+        Message::system(build_react_system_prompt_full(
             context,
             config.allow_check_commands,
+            config.enable_public_apis_tools,
             &mcp_tools,
         )),
         Message::user(enriched_prompt),
@@ -623,6 +650,63 @@ pub async fn run_react_turn_with_events<B: ChatBackend>(
                 } else {
                     (
                         "Tool error: run_check is disabled (enable Verify / Self-Check toggle to allow)."
+                            .to_string(),
+                        None,
+                    )
+                }
+            } else if call.name == "search_public_apis" {
+                if config.enable_public_apis_tools {
+                    let query = call
+                        .args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let category = call.args.get("category").and_then(Value::as_str);
+                    let no_auth_only = call
+                        .args
+                        .get("no_auth_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let limit = call
+                        .args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8) as usize;
+                    let catalog = PublicApisCatalog::load_or_starter(root);
+                    let hits = catalog.search(query, category, no_auth_only, limit);
+                    (catalog.format_for_agent(&hits), None)
+                } else {
+                    (
+                        "Tool error: Public APIs Hub plugin is disabled. Enable it in Marketplace -> Extensions to use `search_public_apis`."
+                            .to_string(),
+                        None,
+                    )
+                }
+            } else if call.name == "probe_api" {
+                if config.enable_public_apis_tools {
+                    match call.args.get("url").and_then(Value::as_str) {
+                        Some(url) => match probe_public_api(url).await {
+                            Ok(res) => {
+                                let trunc = if res.truncated { " (truncated)" } else { "" };
+                                (
+                                    format!(
+                                        "HTTP {} ({}) for `{}`{}:\n{}",
+                                        res.status,
+                                        res.content_type,
+                                        res.url,
+                                        trunc,
+                                        res.body_preview
+                                    ),
+                                    None,
+                                )
+                            }
+                            Err(err) => (format!("probe_api error: {err}"), None),
+                        },
+                        None => ("Tool error: probe_api requires `url`".to_string(), None),
+                    }
+                } else {
+                    (
+                        "Tool error: Public APIs Hub plugin is disabled. Enable it in Marketplace -> Extensions to use `probe_api`."
                             .to_string(),
                         None,
                     )
