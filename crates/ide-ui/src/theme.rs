@@ -4,7 +4,83 @@
 //! aesthetic) and crisp neutral surfaces in Light mode, with automatic OS theme
 //! tracking in System Default mode.
 
-use eframe::egui::{self, Color32, Stroke, Theme, Visuals};
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme,
+    Visuals,
+};
+use std::sync::Arc;
+
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const JETBRAINS_MONO_TTF: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Custom `FontFamily` name for crisp Inter SemiBold UI headings and accents.
+pub const FONT_SEMIBOLD: &str = "semibold";
+
+/// Helper to construct an `Inter SemiBold` `FontId` of the given point size.
+pub fn semibold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(Arc::from(FONT_SEMIBOLD)))
+}
+
+/// Install bundled `Inter` (UI) and `JetBrains Mono` (code/terminal) fonts so
+/// Windows, macOS, and Linux render identical, sharp modern developer typography.
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    fonts.font_data.insert(
+        "inter_regular".to_owned(),
+        Arc::new(FontData::from_static(INTER_REGULAR_TTF)),
+    );
+    fonts.font_data.insert(
+        "inter_semibold".to_owned(),
+        Arc::new(FontData::from_static(INTER_SEMIBOLD_TTF)),
+    );
+    fonts.font_data.insert(
+        "jetbrains_mono".to_owned(),
+        Arc::new(FontData::from_static(JETBRAINS_MONO_TTF)),
+    );
+
+    // Primary UI font: Inter Regular (with egui's bundled fallbacks kept behind it)
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter_regular".to_owned());
+
+    // Primary Code & Terminal font: JetBrains Mono
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "jetbrains_mono".to_owned());
+
+    // Dedicated SemiBold family for crisp headings & brand lockups
+    fonts.families.insert(
+        FontFamily::Name(Arc::from(FONT_SEMIBOLD)),
+        vec!["inter_semibold".to_owned(), "inter_regular".to_owned()],
+    );
+
+    ctx.set_fonts(fonts);
+
+    ctx.style_mut(|style| {
+        style
+            .text_styles
+            .insert(TextStyle::Heading, semibold_font(17.0));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.5));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(11.0));
+    });
+}
 
 /// User-selectable appearance mode persisted in `.godeep/config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,5 +234,18 @@ mod tests {
         assert_eq!(ThemeId::from_id("unknown"), ThemeId::System);
         assert!(ThemeId::System.resolves_dark(Some(Theme::Dark)));
         assert!(!ThemeId::System.resolves_dark(Some(Theme::Light)));
+    }
+
+    #[test]
+    fn bundled_fonts_are_valid_ttf_binaries() {
+        for bytes in [INTER_REGULAR_TTF, INTER_SEMIBOLD_TTF, JETBRAINS_MONO_TTF] {
+            assert!(bytes.len() > 100_000, "bundled font appears truncated");
+            // Standard TrueType sfnt header (\0\x01\0\0) or OpenType ('OTTO')
+            let magic = &bytes[0..4];
+            assert!(
+                magic == b"\x00\x01\x00\x00" || magic == b"OTTO",
+                "unexpected font header: {magic:?}"
+            );
+        }
     }
 }

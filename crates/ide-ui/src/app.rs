@@ -41,8 +41,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
 use crate::icons::{
-    activity_rail_button, paint_chevron, paint_file_glyph, paint_folder_glyph, toolbar_icon_button,
-    ActivityIcon, ToolbarIcon,
+    activity_rail_button, ai_spark_toggle_button, command_palette_bar_button, paint_chevron,
+    paint_file_glyph, paint_folder_glyph, toolbar_icon_button, welcome_action_button,
+    workspace_switcher_button, ActivityIcon, ToolbarIcon, WelcomeIcon,
 };
 use crate::marketplace::{
     builtin_catalog, install_agent_skill, install_mcp_server, is_binary_on_path,
@@ -50,7 +51,7 @@ use crate::marketplace::{
     ExtensionPayload, MarketplaceFilter,
 };
 use crate::platform::{self, PlatformInfo};
-use crate::theme::{apply_theme, ThemeId, ThemePalette};
+use crate::theme::{apply_theme, configure_fonts, semibold_font, ThemeId, ThemePalette};
 
 const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
 const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
@@ -144,7 +145,7 @@ pub fn run_desktop(initial_workspace: PathBuf) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_title("GoDeep — Pure-Rust AI IDE");
+        .with_title("GoDeep");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -171,6 +172,7 @@ pub struct GoDeepApp {
     platform: PlatformInfo,
     theme: ThemeId,
     palette: ThemePalette,
+    logo_texture: Option<egui::TextureHandle>,
     root: PathBuf,
     root_input: String,
     index: Option<WorkspaceIndex>,
@@ -308,7 +310,19 @@ impl GoDeepApp {
         let platform = platform::detect_platform();
         let config = WorkspaceConfig::load(&root);
         let theme = ThemeId::from_id(&config.theme);
+        configure_fonts(&cc.egui_ctx);
         let palette = apply_theme(&cc.egui_ctx, theme);
+        let logo_texture = eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok().map(|icon| {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            cc.egui_ctx.load_texture(
+                "godeep_logo",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
         let index = WorkspaceIndex::build(&root).ok();
         let context = WorkspaceContext::load(&root).unwrap_or_else(|_| WorkspaceContext {
             root: root.clone(),
@@ -331,6 +345,7 @@ impl GoDeepApp {
             platform,
             theme,
             palette,
+            logo_texture,
             root_input: root.display().to_string(),
             root: root.clone(),
             index,
@@ -430,7 +445,7 @@ impl GoDeepApp {
             agent_running: false,
             agent_status: "idle".to_string(),
             composer_log: vec![ComposerEntry::AssistantStream(
-                "GoDeep Ready. Inbuilt Andrej Karpathy Coding Discipline is active on every turn. Ask to inspect code, search symbols, or propose 1-click unified diffs.".to_string(),
+                "Ready. Inbuilt Andrej Karpathy Coding Discipline is active on every turn. Ask to inspect code, search symbols, or propose 1-click unified diffs.".to_string(),
             )],
         };
 
@@ -1538,21 +1553,36 @@ impl eframe::App for GoDeepApp {
             .frame(egui::Frame::default().fill(pal.panel).inner_margin(6))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("GoDeep").strong().size(14.5).color(pal.accent));
-                    ui.separator();
+                    if let Some(tex) = &self.logo_texture {
+                        let logo_resp = ui
+                            .add(
+                                egui::Image::new((tex.id(), egui::vec2(24.0, 24.0)))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("GoDeep — Pure-Rust, GPU-Accelerated AI IDE");
+                        if logo_resp.clicked() {
+                            self.show_command_palette = true;
+                            self.command_palette_query.clear();
+                            self.command_palette_focus = true;
+                        }
+                    }
+                    ui.add_space(4.0);
 
                     let ws_name = self
                         .root
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Workspace");
-                    if ui
-                        .button(RichText::new(format!("{ws_name}  ▾")).strong().color(pal.text))
-                        .on_hover_text(format!(
+                    if workspace_switcher_button(
+                        ui,
+                        ws_name,
+                        pal,
+                        &format!(
                             "Current workspace: {}\nClick to open another folder",
                             self.root.display()
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         self.browse_workspace_async(ctx.clone());
                     }
@@ -1568,20 +1598,15 @@ impl eframe::App for GoDeepApp {
                         self.reindex_workspace(ctx);
                     }
 
-                    ui.add_space(10.0);
-                    let palette_label = format!(
-                        "Search files or run commands...   ({}+Shift+P)",
-                        self.platform.primary_modifier
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(palette_label).size(12.0).color(pal.muted),
-                            )
-                            .min_size(egui::vec2(300.0, 24.0)),
-                        )
-                        .on_hover_text("Open Command Palette (Ctrl/Cmd+Shift+P)")
-                        .clicked()
+                    ui.add_space(8.0);
+                    let palette_shortcut = format!("{}+Shift+P", self.platform.primary_modifier);
+                    if command_palette_bar_button(
+                        ui,
+                        "Search files or run commands...",
+                        &palette_shortcut,
+                        pal,
+                    )
+                    .clicked()
                     {
                         self.show_command_palette = true;
                         self.command_palette_query.clear();
@@ -1589,14 +1614,13 @@ impl eframe::App for GoDeepApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ai_color = if self.show_agent_panel { pal.accent } else { pal.muted };
-                        if ui
-                            .selectable_label(
-                                self.show_agent_panel,
-                                RichText::new("✦ AI").color(ai_color).strong(),
-                            )
-                            .on_hover_text("Toggle AI Agent Composer panel")
-                            .clicked()
+                        if ai_spark_toggle_button(
+                            ui,
+                            self.show_agent_panel,
+                            pal,
+                            "Toggle AI Agent Composer panel",
+                        )
+                        .clicked()
                         {
                             self.show_agent_panel = !self.show_agent_panel;
                         }
@@ -3180,7 +3204,7 @@ impl eframe::App for GoDeepApp {
 
                 ui.separator();
                 let prompt_hint = format!(
-                    "Ask GoDeep Agent... ({}+Enter to send)",
+                    "Ask AI Agent... ({}+Enter to send)",
                     self.platform.primary_modifier
                 );
                 let prompt_resp = ui.add(
@@ -4035,55 +4059,79 @@ impl eframe::App for GoDeepApp {
                 } else {
                     let mut open_recent: Option<PathBuf> = None;
                     ui.vertical_centered(|ui| {
-                        ui.add_space(70.0);
-                        ui.label(RichText::new("GoDeep").strong().size(34.0).color(pal.accent));
+                        ui.add_space(64.0);
+                        if let Some(tex) = &self.logo_texture {
+                            ui.add(egui::Image::new((tex.id(), egui::vec2(80.0, 80.0))));
+                        }
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new("Pure-Rust, GPU-Accelerated AI IDE")
-                                .size(13.5)
+                                .font(semibold_font(13.5))
                                 .color(pal.muted),
                         );
                         ui.add_space(22.0);
                         egui::Frame::group(ui.style())
                             .fill(pal.card)
-                            .inner_margin(16)
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(18)
                             .show(ui, |ui| {
-                                ui.set_width(380.0);
+                                ui.set_width(400.0);
                                 ui.label(
-                                    RichText::new("START").strong().size(11.0).color(pal.muted),
+                                    RichText::new("START")
+                                        .font(semibold_font(10.5))
+                                        .color(pal.muted),
                                 );
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .button(
-                                            RichText::new("📂 Open Folder...")
-                                                .color(pal.accent)
-                                                .strong(),
-                                        )
-                                        .clicked()
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if welcome_action_button(
+                                        ui,
+                                        WelcomeIcon::OpenFolder,
+                                        "Open Folder...",
+                                        true,
+                                        pal,
+                                    )
+                                    .clicked()
                                     {
                                         self.browse_workspace_async(ctx.clone());
                                     }
-                                    if ui.button("📄 New File").clicked() {
+                                    if welcome_action_button(
+                                        ui,
+                                        WelcomeIcon::NewFile,
+                                        "New File",
+                                        false,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
                                         self.show_sidebar = true;
                                         self.sidebar_tab = SidebarTab::Files;
                                         self.create_target = Some(CreateTarget::File);
                                         self.create_input_focus = true;
                                     }
-                                    if ui.button("⌘ Command Palette").clicked() {
+                                    if welcome_action_button(
+                                        ui,
+                                        WelcomeIcon::CommandPalette,
+                                        "Commands",
+                                        false,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
                                         self.show_command_palette = true;
                                         self.command_palette_query.clear();
                                         self.command_palette_focus = true;
                                     }
                                 });
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                                 ui.separator();
+                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("SHORTCUTS")
-                                        .strong()
-                                        .size(11.0)
+                                        .font(semibold_font(10.5))
                                         .color(pal.muted),
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 let m = &self.platform.primary_modifier;
                                 for (k, desc) in [
                                     (format!("{m}+P"), "Quick Open file"),
@@ -4094,16 +4142,26 @@ impl eframe::App for GoDeepApp {
                                     ("F5".to_string(), "Run active file"),
                                 ] {
                                     ui.horizontal(|ui| {
+                                        let key_badge = egui::Frame::default()
+                                            .fill(pal.panel)
+                                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 2));
+                                        ui.allocate_ui(egui::vec2(118.0, 22.0), |ui| {
+                                            key_badge.show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&k)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(pal.text),
+                                                );
+                                            });
+                                        });
                                         ui.label(
-                                            RichText::new(format!("{k:<12}"))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(pal.accent),
-                                        );
-                                        ui.label(
-                                            RichText::new(desc).size(11.5).color(pal.muted),
+                                            RichText::new(desc).size(12.0).color(pal.muted),
                                         );
                                     });
+                                    ui.add_space(2.0);
                                 }
 
                                 if !self.config.recent_workspaces.is_empty() {

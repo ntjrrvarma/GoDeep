@@ -1,0 +1,16 @@
+Bundled Fonts License Notice (SIL Open Font License 1.1)
+========================================================
+
+GoDeep bundles the following open-source fonts for consistent cross-platform
+rendering across Windows, macOS, and Linux:
+
+1. Inter (Inter-Regular.ttf, Inter-SemiBold.ttf)
+   Copyright (c) The Inter Project Authors (https://github.com/rsms/inter)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+2. JetBrains Mono (JetBrainsMono-Regular.ttf)
+   Copyright (c) 2020 JetBrains s.r.o. (https://github.com/JetBrains/JetBrainsMono)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+Both fonts are free for open-source and commercial redistribution under the
+SIL OFL 1.1 license (https://scripts.sil.org/OFL).

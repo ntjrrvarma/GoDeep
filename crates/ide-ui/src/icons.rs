@@ -442,3 +442,293 @@ pub fn paint_file_glyph(
         Stroke::new(2.0_f32, accent),
     );
 }
+
+/// Draw a crisp 4-point AI spark glyph via two convex diamonds (zero Unicode tofu).
+pub fn paint_ai_spark(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let rx = rect.width() * 0.46;
+    let ry = rect.height() * 0.46;
+    let waist = 0.24;
+    let vert = vec![
+        Pos2::new(c.x, c.y - ry),
+        Pos2::new(c.x + rx * waist, c.y),
+        Pos2::new(c.x, c.y + ry),
+        Pos2::new(c.x - rx * waist, c.y),
+    ];
+    let horiz = vec![
+        Pos2::new(c.x - rx, c.y),
+        Pos2::new(c.x, c.y - ry * waist),
+        Pos2::new(c.x + rx, c.y),
+        Pos2::new(c.x, c.y + ry * waist),
+    ];
+    painter.add(egui::Shape::convex_polygon(vert, color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(horiz, color, Stroke::NONE));
+}
+
+/// Top-bar workspace switcher pill: vector folder + workspace name + vector chevron.
+pub fn workspace_switcher_button(
+    ui: &mut Ui,
+    ws_name: &str,
+    pal: ThemePalette,
+    tooltip: &str,
+) -> Response {
+    let font = crate::theme::semibold_font(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(ws_name.to_string(), font, pal.text);
+    let width = (16.0 + 6.0 + galley.size().x + 6.0 + 10.0 + 14.0).max(76.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            if pal.is_dark {
+                Color32::from_rgb(48, 48, 52)
+            } else {
+                Color32::from_rgb(230, 230, 235)
+            }
+        } else {
+            pal.card
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let folder_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        paint_folder_glyph(painter, folder_rect, false, pal.muted);
+
+        let text_pos = Pos2::new(
+            folder_rect.right() + 6.0,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, pal.text);
+
+        let chev_rect = Rect::from_center_size(
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            Vec2::splat(10.0),
+        );
+        paint_chevron(painter, chev_rect, true, pal.muted);
+    }
+
+    response.on_hover_text(tooltip)
+}
+
+/// Top-bar VS Code / Cursor-style Command Center search pill with vector magnifying glass.
+pub fn command_palette_bar_button(
+    ui: &mut Ui,
+    hint: &str,
+    shortcut: &str,
+    pal: ThemePalette,
+) -> Response {
+    let width = 310.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            if pal.is_dark {
+                Color32::from_rgb(44, 44, 48)
+            } else {
+                Color32::from_rgb(234, 234, 238)
+            }
+        } else {
+            pal.card
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Vector magnifying glass on left
+        let lens = Pos2::new(rect.left() + 13.0, rect.center().y - 1.0);
+        let stroke = Stroke::new(1.3_f32, pal.muted);
+        painter.circle_stroke(lens, 4.0, stroke);
+        painter.line_segment(
+            [Pos2::new(lens.x + 2.8, lens.y + 2.8), Pos2::new(lens.x + 5.6, lens.y + 5.6)],
+            stroke,
+        );
+
+        let hint_galley = ui.painter().layout_no_wrap(
+            hint.to_string(),
+            egui::FontId::proportional(12.0),
+            pal.muted,
+        );
+        painter.galley(
+            Pos2::new(rect.left() + 26.0, rect.center().y - hint_galley.size().y * 0.5),
+            hint_galley,
+            pal.muted,
+        );
+
+        let kbd_galley = ui.painter().layout_no_wrap(
+            shortcut.to_string(),
+            egui::FontId::monospace(10.5),
+            pal.muted,
+        );
+        let kbd_w = kbd_galley.size().x + 10.0;
+        let kbd_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - kbd_w - 5.0, rect.center().y - 8.5),
+            Vec2::new(kbd_w, 17.0),
+        );
+        painter.rect(
+            kbd_rect,
+            CornerRadius::same(4),
+            pal.panel,
+            Stroke::new(1.0_f32, pal.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                kbd_rect.center().x - kbd_galley.size().x * 0.5,
+                kbd_rect.center().y - kbd_galley.size().y * 0.5,
+            ),
+            kbd_galley,
+            pal.muted,
+        );
+    }
+    response.on_hover_text(format!("Open Command Palette ({shortcut})"))
+}
+
+/// Top-bar vector AI Agent toggle button (crisp 4-point spark + "AI").
+pub fn ai_spark_toggle_button(
+    ui: &mut Ui,
+    active: bool,
+    pal: ThemePalette,
+    tooltip: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(48.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let fg = if active {
+            pal.accent
+        } else if hovered {
+            pal.text
+        } else {
+            pal.muted
+        };
+        let painter = ui.painter();
+        if active || hovered {
+            let bg = if active {
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 28)
+            } else {
+                Color32::from_rgba_unmultiplied(pal.text.r(), pal.text.g(), pal.text.b(), 16)
+            };
+            painter.rect_filled(rect, CornerRadius::same(6), bg);
+        }
+        let spark_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        paint_ai_spark(painter, spark_rect, fg);
+
+        let galley = ui
+            .painter()
+            .layout_no_wrap("AI".to_string(), crate::theme::semibold_font(12.0), fg);
+        painter.galley(
+            Pos2::new(spark_rect.right() + 4.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    response.on_hover_text(tooltip)
+}
+
+/// Icon variants for the Welcome screen START action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeIcon {
+    OpenFolder,
+    NewFile,
+    CommandPalette,
+}
+
+/// Clean Welcome screen action button with vector glyph (zero emojis).
+pub fn welcome_action_button(
+    ui: &mut Ui,
+    icon: WelcomeIcon,
+    label: &str,
+    primary: bool,
+    pal: ThemePalette,
+) -> Response {
+    let fg = if primary { pal.accent } else { pal.text };
+    let font = if primary {
+        crate::theme::semibold_font(12.5)
+    } else {
+        egui::FontId::proportional(12.5)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let width = 14.0 + 6.0 + galley.size().x + 20.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if primary {
+            let alpha = if hovered { 42 } else { 24 };
+            Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), alpha)
+        } else if hovered {
+            if pal.is_dark {
+                Color32::from_rgb(50, 50, 54)
+            } else {
+                Color32::from_rgb(232, 232, 236)
+            }
+        } else {
+            pal.panel
+        };
+        let border = if primary {
+            Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 110)
+        } else {
+            pal.border
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        match icon {
+            WelcomeIcon::OpenFolder => paint_folder_glyph(painter, icon_rect, true, fg),
+            WelcomeIcon::NewFile => paint_file_glyph(painter, icon_rect, pal.accent, fg),
+            WelcomeIcon::CommandPalette => {
+                // Crisp `>_` command icon
+                let st = Stroke::new(1.4_f32, fg);
+                let c = icon_rect.center();
+                painter.line_segment(
+                    [Pos2::new(c.x - 4.5, c.y - 3.5), Pos2::new(c.x - 0.5, c.y)],
+                    st,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x - 0.5, c.y), Pos2::new(c.x - 4.5, c.y + 3.5)],
+                    st,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + 1.0, c.y + 3.2), Pos2::new(c.x + 5.2, c.y + 3.2)],
+                    st,
+                );
+            }
+        }
+
+        painter.galley(
+            Pos2::new(icon_rect.right() + 7.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+
+    response
+}
