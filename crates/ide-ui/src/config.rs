@@ -25,6 +25,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub show_enterprise_features: bool,
     #[serde(default)]
+    pub public_apis_enabled: bool,
+    #[serde(default)]
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
     pub open_tabs: Vec<String>,
@@ -51,6 +53,7 @@ impl Default for WorkspaceConfig {
             allow_check_commands: false,
             theme: default_theme(),
             show_enterprise_features: false,
+            public_apis_enabled: false,
             recent_workspaces: Vec::new(),
             open_tabs: Vec::new(),
         }

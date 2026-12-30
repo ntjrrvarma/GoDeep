@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, RichText};
 use godeep_agent_core::{
-    resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent, AgentRunConfig,
-    CheckpointRecord, CheckpointStore, ProposedEdit, WorkspaceContext,
+    probe_public_api, resolve_safe_path, run_react_turn_with_events, ActiveFileContext, AgentEvent,
+    AgentRunConfig, ApiProbeResult, CheckpointRecord, CheckpointStore, ProposedEdit,
+    PublicApisCatalog, WorkspaceContext,
 };
 use godeep_comms_suite::{
     format_inbox_item_for_agent, triage_priority, ChannelId, DormantCommsRuntime, InboxCategory,
@@ -136,6 +137,8 @@ enum UiMessage {
     McpStatus(McpStatusSnapshot),
     DapStarted(Arc<DapClient>),
     Dap(DapEvent),
+    PublicApisSynced(Result<PublicApisCatalog, String>),
+    PublicApiProbed(Result<ApiProbeResult, String>),
 }
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/godeep-icon-256.png");
@@ -220,9 +223,16 @@ pub struct GoDeepApp {
     show_inline_bar: bool,
     inline_prompt: String,
 
-    // Native Extensions Marketplace (v0.9)
+    // Native Extensions Marketplace (v0.9) & Opt-in Public APIs Hub plugin
     marketplace_query: String,
     marketplace_filter: MarketplaceFilter,
+    public_apis_catalog: Option<PublicApisCatalog>,
+    public_apis_syncing: bool,
+    public_apis_status: String,
+    public_apis_query: String,
+    public_apis_no_auth_only: bool,
+    public_apis_probing: bool,
+    public_apis_probe_output: Option<String>,
 
     // Search drawer
     search_query: String,
@@ -337,6 +347,11 @@ impl GoDeepApp {
         let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
         let mcp_status = mcp_registry.status_snapshot();
         let org_pack = OrgPackState::load(&root);
+        let public_apis_catalog = if config.public_apis_enabled {
+            Some(PublicApisCatalog::load_or_starter(&root))
+        } else {
+            None
+        };
         let work_inbox = WorkInboxStore::load(&root);
 
         let mut app = Self {
@@ -389,6 +404,13 @@ impl GoDeepApp {
             inline_prompt: String::new(),
             marketplace_query: String::new(),
             marketplace_filter: MarketplaceFilter::All,
+            public_apis_catalog,
+            public_apis_syncing: false,
+            public_apis_status: String::new(),
+            public_apis_query: String::new(),
+            public_apis_no_auth_only: true,
+            public_apis_probing: false,
+            public_apis_probe_output: None,
             search_query: String::new(),
             show_search_drawer: false,
             search_hits: Vec::new(),
@@ -519,6 +541,13 @@ impl GoDeepApp {
         self.mcp_status = self.mcp_registry.status_snapshot();
         self.org_pack = OrgPackState::load(&new_root);
         self.work_inbox = WorkInboxStore::load(&new_root);
+        self.public_apis_catalog = if self.config.public_apis_enabled {
+            Some(PublicApisCatalog::load_or_starter(&new_root))
+        } else {
+            None
+        };
+        self.public_apis_probe_output = None;
+        self.public_apis_status.clear();
         self.oidc_preview_url = None;
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
@@ -1119,6 +1148,7 @@ impl GoDeepApp {
         let mut cfg = AgentRunConfig::new(self.config.model.clone());
         cfg.auto_apply_edits = self.auto_apply;
         cfg.allow_check_commands = self.config.allow_check_commands;
+        cfg.enable_public_apis_tools = self.config.public_apis_enabled;
         cfg.pinned_files = self.pinned_files.iter().cloned().collect();
         cfg.mcp_registry = Some(Arc::clone(&self.mcp_registry));
         if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
@@ -1370,8 +1400,64 @@ impl GoDeepApp {
                         self.dap_log.push_str(&format!("[dap error] {err}\n"));
                     }
                 },
+                UiMessage::PublicApisSynced(res) => {
+                    self.public_apis_syncing = false;
+                    match res {
+                        Ok(cat) => {
+                            let count = cat.entries.len();
+                            self.public_apis_catalog = Some(cat);
+                            self.public_apis_status = format!("Synced {count} public APIs");
+                            self.status_banner = format!("Public APIs Hub: {count} APIs cached");
+                        }
+                        Err(err) => {
+                            self.public_apis_status = format!("Using starter set ({err})");
+                            self.status_banner = format!("Public APIs sync failed: {err}");
+                        }
+                    }
+                }
+                UiMessage::PublicApiProbed(res) => {
+                    self.public_apis_probing = false;
+                    match res {
+                        Ok(probe) => {
+                            let trunc = if probe.truncated { " (truncated)" } else { "" };
+                            self.public_apis_probe_output = Some(format!(
+                                "HTTP {} · {}{}\n{}",
+                                probe.status, probe.content_type, trunc, probe.body_preview
+                            ));
+                        }
+                        Err(err) => {
+                            self.public_apis_probe_output = Some(format!("Probe error: {err}"));
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn sync_public_apis_async(&mut self, ctx: egui::Context) {
+        if self.public_apis_syncing {
+            return;
+        }
+        self.public_apis_syncing = true;
+        self.public_apis_status = "Syncing public-apis/public-apis...".to_string();
+        let tx = self.tx.clone();
+        let root = self.root.clone();
+        self.rt.spawn(async move {
+            let res = PublicApisCatalog::sync_from_github(&root).await;
+            let _ = tx.send(UiMessage::PublicApisSynced(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn probe_public_api_async(&mut self, url: String, ctx: egui::Context) {
+        self.public_apis_probing = true;
+        self.public_apis_probe_output = Some(format!("Probing {url}..."));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = probe_public_api(&url).await;
+            let _ = tx.send(UiMessage::PublicApiProbed(res));
+            ctx.request_repaint();
+        });
     }
 
     fn start_dap_session(&mut self, ctx: egui::Context) {
@@ -2340,6 +2426,10 @@ impl eframe::App for GoDeepApp {
                         let mut skill_install: Option<(&'static str, &'static str)> = None;
                         let mut skill_remove: Option<&'static str> = None;
                         let mut terminal_install_cmd: Option<String> = None;
+                        let mut toggle_public_apis: Option<bool> = None;
+                        let mut trigger_public_apis_sync = false;
+                        let mut api_url_to_probe: Option<String> = None;
+                        let mut api_prompt_for_agent: Option<String> = None;
 
                         egui::ScrollArea::vertical()
                             .id_salt("marketplace_scroll")
@@ -2394,6 +2484,58 @@ impl eframe::App for GoDeepApp {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| match &entry.payload {
+                                                        ExtensionPayload::PublicApisPlugin => {
+                                                            if self.config.public_apis_enabled {
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("Disable")
+                                                                            .color(pal.red),
+                                                                    )
+                                                                    .on_hover_text("Disable plugin (0 Agent prompt tokens)")
+                                                                    .clicked()
+                                                                {
+                                                                    toggle_public_apis = Some(false);
+                                                                }
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        !self.public_apis_syncing,
+                                                                        egui::Button::new(
+                                                                            RichText::new(if self.public_apis_syncing {
+                                                                                "Syncing..."
+                                                                            } else {
+                                                                                "Sync"
+                                                                            })
+                                                                            .size(11.0),
+                                                                        )
+                                                                        .small(),
+                                                                    )
+                                                                    .on_hover_text("Refresh full 1,400+ catalog from public-apis/public-apis")
+                                                                    .clicked()
+                                                                {
+                                                                    trigger_public_apis_sync = true;
+                                                                }
+                                                                let count = self
+                                                                    .public_apis_catalog
+                                                                    .as_ref()
+                                                                    .map(|c| c.entries.len())
+                                                                    .unwrap_or(0);
+                                                                ui.label(
+                                                                    RichText::new(format!("On ({count})"))
+                                                                        .size(10.5)
+                                                                        .color(pal.green),
+                                                                );
+                                                            } else if ui
+                                                                .small_button(
+                                                                    RichText::new("Enable")
+                                                                        .color(pal.green)
+                                                                        .strong(),
+                                                                )
+                                                                .on_hover_text("Enable opt-in Public APIs Hub & Agent tools")
+                                                                .clicked()
+                                                            {
+                                                                toggle_public_apis = Some(true);
+                                                            }
+                                                        }
                                                         ExtensionPayload::McpServer {
                                                             server_key,
                                                             command,
@@ -2510,7 +2652,196 @@ impl eframe::App for GoDeepApp {
                                         });
                                     ui.add_space(4.0);
                                 }
+
+                                // Inline Public APIs Explorer — shown ONLY when the opt-in plugin is enabled.
+                                if self.config.public_apis_enabled {
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    let total = self
+                                        .public_apis_catalog
+                                        .as_ref()
+                                        .map(|c| c.entries.len())
+                                        .unwrap_or(0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("PUBLIC APIS ({total})"))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(pal.accent),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.checkbox(
+                                                    &mut self.public_apis_no_auth_only,
+                                                    RichText::new("No Auth").size(10.5),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if !self.public_apis_status.is_empty() {
+                                        ui.label(
+                                            RichText::new(&self.public_apis_status)
+                                                .size(10.0)
+                                                .color(pal.muted),
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.public_apis_query)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Search weather, crypto, NASA, finance..."),
+                                    );
+                                    ui.add_space(4.0);
+
+                                    if let Some(cat) = &self.public_apis_catalog {
+                                        let hits = cat.search(
+                                            &self.public_apis_query,
+                                            None,
+                                            self.public_apis_no_auth_only,
+                                            10,
+                                        );
+                                        for api in hits {
+                                            egui::Frame::group(ui.style())
+                                                .fill(pal.panel)
+                                                .inner_margin(6)
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&api.name)
+                                                                .strong()
+                                                                .size(11.5)
+                                                                .color(pal.text),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let auth_txt = if api.is_no_auth() {
+                                                                    "No Auth"
+                                                                } else {
+                                                                    api.auth.as_str()
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(auth_txt)
+                                                                        .monospace()
+                                                                        .size(9.5)
+                                                                        .color(if api.is_no_auth() {
+                                                                            pal.green
+                                                                        } else {
+                                                                            pal.amber
+                                                                        }),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(&api.description)
+                                                            .size(10.5)
+                                                            .color(pal.muted),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&api.category)
+                                                                .size(9.5)
+                                                                .color(pal.muted),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("Ask Agent")
+                                                                            .color(pal.accent),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    api_prompt_for_agent = Some(format!(
+                                                                        "Use the `{}` public API ({}, category: {}, auth: {}) — first probe it with `probe_api` to check the live response schema, then help me integrate it cleanly into this project.",
+                                                                        api.name,
+                                                                        api.url,
+                                                                        api.category,
+                                                                        if api.is_no_auth() { "None" } else { &api.auth }
+                                                                    ));
+                                                                }
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        !self.public_apis_probing,
+                                                                        egui::Button::new(
+                                                                            RichText::new("Test GET")
+                                                                                .size(10.5),
+                                                                        )
+                                                                        .small(),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    api_url_to_probe =
+                                                                        Some(api.url.clone());
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+
+                                    if let Some(preview) = &self.public_apis_probe_output {
+                                        ui.add_space(4.0);
+                                        egui::Frame::group(ui.style())
+                                            .fill(pal.canvas)
+                                            .inner_margin(6)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("LIVE PROBE OUTPUT")
+                                                        .strong()
+                                                        .size(9.5)
+                                                        .color(pal.accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new(preview)
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(pal.text),
+                                                );
+                                            });
+                                    }
+                                }
                             });
+
+                        if let Some(enable) = toggle_public_apis {
+                            self.config.public_apis_enabled = enable;
+                            let _ = self.config.save(&self.root);
+                            if enable {
+                                self.public_apis_catalog =
+                                    Some(PublicApisCatalog::load_or_starter(&self.root));
+                                self.sync_public_apis_async(ctx.clone());
+                                self.status_banner =
+                                    "Public APIs Hub enabled (syncing catalog...)".to_string();
+                            } else {
+                                self.public_apis_catalog = None;
+                                self.public_apis_probe_output = None;
+                                self.public_apis_status.clear();
+                                self.status_banner =
+                                    "Public APIs Hub disabled (0 prompt tokens)".to_string();
+                            }
+                        }
+                        if trigger_public_apis_sync {
+                            self.sync_public_apis_async(ctx.clone());
+                        }
+                        if let Some(url) = api_url_to_probe {
+                            self.probe_public_api_async(url, ctx.clone());
+                        }
+                        if let Some(prompt) = api_prompt_for_agent {
+                            self.show_agent_panel = true;
+                            self.agent_prompt = prompt;
+                            self.status_banner =
+                                "API prompt loaded in Agent Composer — press Ctrl+Enter to run"
+                                    .to_string();
+                        }
 
                         if let Some(theme) = theme_to_apply {
                             self.set_theme(theme, ctx);
