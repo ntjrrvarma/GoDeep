@@ -265,8 +265,73 @@ pub fn builtin_catalog() -> Vec<ExtensionEntry> {
                 skill_markdown: "---\nname: python-clean-tdd\ndescription: Enforce Python type hints, explicit exception handling, and pytest unit tests.\n---\n\n# Python Clean Code & Pytest\n\n- Add explicit type annotations to public functions.\n- Guard edge cases (division by zero, invalid input, missing files) explicitly.\n- Pair every non-trivial fix with a concise `pytest` test case.\n",
             },
         },
+        ExtensionEntry {
+            id: "skill-public-apis",
+            name: "Public APIs Advisor (public-apis)",
+            author: "public-apis / GoDeep",
+            description: "Teaches Agent to recommend verified free public REST & AI APIs, compare Auth/CORS, and scaffold integrations.",
+            kind: ExtensionKind::AgentSkill,
+            payload: ExtensionPayload::AgentSkill {
+                skill_dir: "public-apis-advisor",
+                skill_markdown: PUBLIC_APIS_SKILL_MD,
+            },
+        },
     ]
 }
+
+const PUBLIC_APIS_SKILL_MD: &str = r#"---
+name: public-apis-advisor
+description: Recommend verified free public REST APIs (from public-apis/public-apis) and free-tier AI APIs, compare Auth/HTTPS/CORS limits, verify endpoints against link rot, and scaffold clean client integrations.
+---
+
+# Public APIs Advisor (`public-apis/public-apis`)
+
+When the user asks which free or public API they can use for a feature, prototype, dashboard, or app:
+
+## 1. Response Format
+Present the **top 2–3 best-fit APIs** in a compact comparison table:
+`API | Auth | HTTPS / CORS | Best For | Base URL / Docs`
+
+Always prefer **No Auth + HTTPS + CORS** APIs first for quick prototypes and browser apps.
+
+## 2. Verified High-Uptime Free Public APIs (Curated Starter Map)
+- **Weather & Climate:**
+  - `Open-Meteo` — Auth: None | HTTPS + CORS | Forecast, historical, air quality (`https://api.open-meteo.com/v1/forecast`)
+  - `USGS Earthquake API` — Auth: None | HTTPS + CORS | Live GeoJSON seismic feeds (`https://earthquake.usgs.gov/fdsnws/event/1/`)
+- **Geo, Maps & Countries:**
+  - `REST Countries` — Auth: None | HTTPS + CORS | Country metadata, flags, currencies (`https://restcountries.com/v3.1/all`)
+  - `OpenStreetMap Nominatim` — Auth: None (set User-Agent) | HTTPS | Geocoding & reverse geocoding (`https://nominatim.openstreetmap.org/`)
+  - `ipify` — Auth: None | HTTPS + CORS | Public IP lookup (`https://api.ipify.org?format=json`)
+- **Finance, FX & Crypto:**
+  - `Frankfurter (ECB)` — Auth: None | HTTPS + CORS | Live & historical fiat exchange rates (`https://api.frankfurter.app/latest`)
+  - `CoinGecko (Demo/Public)` — Auth: None/Demo Key | HTTPS + CORS | Crypto prices & market cap (`https://api.coingecko.com/api/v3/simple/price`)
+- **Science, Space & Knowledge:**
+  - `NASA Open APIs` — Auth: `DEMO_KEY` or free apiKey | HTTPS + CORS | APOD, Mars Rovers, NEO (`https://api.nasa.gov/`)
+  - `Wikipedia REST API` — Auth: None | HTTPS + CORS | Article summaries & search (`https://en.wikipedia.org/api/rest_v1/`)
+  - `Open Library` — Auth: None | HTTPS + CORS | Books, ISBNs, covers (`https://openlibrary.org/developers/api`)
+  - `arXiv API` — Auth: None | HTTPS | Scientific preprints Atom feed (`https://export.arxiv.org/api/query`)
+- **News, Community & Media:**
+  - `Hacker News Firebase API` — Auth: None | HTTPS + CORS | Top/new stories & items (`https://hacker-news.firebaseio.com/v0/topstories.json`)
+  - `Spaceflight News API` — Auth: None | HTTPS + CORS | Spaceflight news articles (`https://api.spaceflightnewsapi.net/v4/articles/`)
+  - `TVMaze` — Auth: None | HTTPS + CORS | TV shows, schedules, episodes (`https://api.tvmaze.com/search/shows?q=`)
+  - `TheMealDB` / `Open Food Facts` — Auth: None (test key `1`) | HTTPS + CORS | Recipes & nutrition data
+- **Developer, Mock Data & Package Registries:**
+  - `JSONPlaceholder` / `DummyJSON` — Auth: None | HTTPS + CORS | Mock REST CRUD & e-commerce JSON (`https://dummyjson.com/products`)
+  - `httpbin` — Auth: None | HTTPS + CORS | HTTP request/response debugging (`https://httpbin.org/get`)
+  - `GitHub REST API` — Auth: Optional PAT (60 req/hr unauth) | HTTPS + CORS (`https://api.github.com/`)
+  - `crates.io` / `npm registry` / `PyPI JSON` — Auth: None | HTTPS | Package metadata
+- **Free-Tier AI / LLM APIs (OpenAI-Compatible & REST):**
+  - `Ollama (Local)` — Auth: None | 100% Free & Offline (`http://127.0.0.1:11434`)
+  - `Google Gemini AI Studio` — Free apiKey tier (`https://generativelanguage.googleapis.com`)
+  - `Groq` — Free apiKey tier, OpenAI-compatible (`https://api.groq.com/openai/v1`)
+  - `OpenRouter (:free models)` — Free apiKey tier, OpenAI-compatible (`https://openrouter.ai/api/v1`)
+  - `GitHub Models` — Free with GitHub PAT, OpenAI-compatible (`https://models.inference.ai.azure.com`)
+
+## 3. Link-Rot & Integration Discipline
+1. **Verify before relying:** Older entries in `public-apis/public-apis` can rot or change auth rules. When the user picks an API for a niche category not listed above, check `https://github.com/public-apis/public-apis` and recommend testing the endpoint with a quick `GET` request before scaffolding full code.
+2. **Zero hardcoded secrets:** If an API requires an `apiKey` or `OAuth` token, read it from environment variables (`.env` / `std::env::var`) and never commit keys.
+3. **Production guardrails:** Add explicit HTTP timeouts, status-code error handling, and basic caching/rate-limit awareness in generated client snippets (`reqwest` for Rust, `requests`/`httpx` for Python, `fetch` for JS/TS).
+"#;
 
 /// Check if an MCP server key is currently configured in `<workspace>/.mcp.json`.
 pub fn is_mcp_server_installed(workspace_root: &Path, server_key: &str) -> bool {
