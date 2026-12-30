@@ -43,8 +43,8 @@ use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
 use crate::icons::{
     activity_rail_button, ai_spark_toggle_button, command_palette_bar_button, paint_chevron,
-    paint_file_glyph, paint_folder_glyph, toolbar_icon_button, welcome_action_button,
-    workspace_switcher_button, ActivityIcon, ToolbarIcon, WelcomeIcon,
+    paint_file_glyph, paint_folder_glyph, paint_git_branch_glyph, toolbar_icon_button,
+    welcome_action_button, workspace_switcher_button, ActivityIcon, ToolbarIcon, WelcomeIcon,
 };
 use crate::marketplace::{
     builtin_catalog, install_agent_skill, install_mcp_server, is_binary_on_path,
@@ -67,7 +67,6 @@ enum SidebarTab {
     Git,
     Checkpoints,
     Marketplace,
-    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +200,7 @@ pub struct GoDeepApp {
     git_changed: Vec<GitChangedFile>,
     checkpoints: Vec<CheckpointRecord>,
     show_rules_modal: bool,
+    show_settings_modal: bool,
 
     // Quick Open (Cmd/Ctrl+P) & Command Palette (Cmd/Ctrl+Shift+P)
     show_quick_open: bool,
@@ -385,6 +385,7 @@ impl GoDeepApp {
             git_changed: Vec::new(),
             checkpoints,
             show_rules_modal: false,
+            show_settings_modal: false,
             show_quick_open: false,
             quick_open_query: String::new(),
             quick_open_selected: 0,
@@ -1574,6 +1575,7 @@ impl GoDeepApp {
         });
         let find_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
         let sidebar_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::B));
+        let settings_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma));
         let term_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Backtick));
         let run_pressed = ctx.input(|i| i.key_pressed(egui::Key::F5));
 
@@ -1612,6 +1614,9 @@ impl GoDeepApp {
         }
         if sidebar_pressed {
             self.show_sidebar = !self.show_sidebar;
+        }
+        if settings_pressed {
+            self.show_settings_modal = !self.show_settings_modal;
         }
         if term_pressed {
             self.show_terminal = !self.show_terminal;
@@ -1800,8 +1805,11 @@ impl eframe::App for GoDeepApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.git_is_repo && !self.git_branch.is_empty() {
+                        let (br_rect, _) = ui
+                            .allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        paint_git_branch_glyph(ui.painter(), br_rect, pal.accent);
                         ui.label(
-                            RichText::new(format!("⎇ {}", self.git_branch))
+                            RichText::new(&self.git_branch)
                                 .monospace()
                                 .size(11.5)
                                 .color(pal.accent),
@@ -1907,29 +1915,29 @@ impl eframe::App for GoDeepApp {
                         self.show_debug_drawer = !self.show_debug_drawer;
                     }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        ui.add_space(2.0);
-                        let settings_active =
-                            self.show_sidebar && self.sidebar_tab == SidebarTab::Settings;
-                        if activity_rail_button(
-                            ui,
-                            ActivityIcon::Settings,
-                            settings_active,
-                            None,
-                            pal,
-                            "Settings, Themes & Integrations",
-                            None,
-                        )
-                        .clicked()
-                        {
-                            if settings_active {
-                                self.show_sidebar = false;
-                            } else {
-                                self.show_sidebar = true;
-                                self.sidebar_tab = SidebarTab::Settings;
+                    ui.allocate_ui_with_layout(
+                        ui.available_size(),
+                        egui::Layout::bottom_up(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(2.0);
+                            if activity_rail_button(
+                                ui,
+                                ActivityIcon::Settings,
+                                self.show_settings_modal,
+                                None,
+                                pal,
+                                &format!(
+                                    "Settings, Themes & Integrations ({}+,)",
+                                    self.platform.primary_modifier
+                                ),
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.show_settings_modal = !self.show_settings_modal;
                             }
-                        }
-                    });
+                        },
+                    );
                 });
             });
 
@@ -1946,7 +1954,6 @@ impl eframe::App for GoDeepApp {
                         SidebarTab::Git => "SOURCE CONTROL",
                         SidebarTab::Checkpoints => "UNDO CHECKPOINTS",
                         SidebarTab::Marketplace => "EXTENSIONS MARKETPLACE",
-                        SidebarTab::Settings => "SETTINGS",
                     };
                     ui.horizontal(|ui| {
                         ui.label(
@@ -2305,7 +2312,7 @@ impl eframe::App for GoDeepApp {
                         ui.separator();
                         let total_rules_skills =
                             self.context.rules.len() + self.context.skills.len();
-                        let arrow = if self.show_skills_drawer { "▾" } else { "▸" };
+                        let arrow = if self.show_skills_drawer { "v" } else { ">" };
                         if ui
                             .selectable_label(
                                 false,
@@ -3007,75 +3014,6 @@ impl eframe::App for GoDeepApp {
                         }
                     }
 
-                    SidebarTab::Settings => {
-                        ui.label(RichText::new("APPEARANCE").strong().size(11.0).color(pal.muted));
-                        ui.add_space(4.0);
-                        let mut selected_theme = self.theme;
-                        egui::ComboBox::from_id_salt("theme_select")
-                            .selected_text(selected_theme.label())
-                            .width(f32::INFINITY)
-                            .show_ui(ui, |ui| {
-                                for &t in ThemeId::ALL {
-                                    ui.selectable_value(&mut selected_theme, t, t.label());
-                                }
-                            });
-                        if selected_theme != self.theme {
-                            self.set_theme(selected_theme, ctx);
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.label(RichText::new("WORKSPACE TOOLS").strong().size(11.0).color(pal.muted));
-                        ui.add_space(4.0);
-                        let mcp_count = self.mcp_status.tools.len();
-                        if ui
-                            .button(format!("MCP Servers & Tools ({mcp_count})"))
-                            .clicked()
-                        {
-                            self.show_mcp_modal = true;
-                        }
-                        if ui.button("Active Engineering Rules").clicked() {
-                            self.show_rules_modal = true;
-                        }
-                        if ui.button("Reindex Workspace").clicked() {
-                            self.reindex_workspace(ctx);
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new("ENTERPRISE / TEAM MODULES")
-                                .strong()
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                        ui.add_space(4.0);
-                        if ui
-                            .checkbox(
-                                &mut self.config.show_enterprise_features,
-                                "Show Org, Team Chat & Work Inbox",
-                            )
-                            .on_hover_text(
-                                "Hidden by default for solo IDE focus. Enable to surface Org Pack, Matrix/LiveKit Team Chat, and Work Inbox in the top bar.",
-                            )
-                            .changed()
-                        {
-                            self.persist_config();
-                        }
-                        if self.config.show_enterprise_features {
-                            ui.add_space(4.0);
-                            if ui.small_button("Open Organization Pack").clicked() {
-                                self.show_org_modal = true;
-                            }
-                            if ui.small_button("Open Team Chat & Huddles").clicked() {
-                                self.show_team_modal = true;
-                            }
-                            if ui.small_button("Open Actionable Work Inbox").clicked() {
-                                self.show_inbox_modal = true;
-                            }
-                        }
-                    }
-
                     SidebarTab::Checkpoints => {
                         let mut restore_id = None;
                         egui::ScrollArea::vertical()
@@ -3212,15 +3150,22 @@ impl eframe::App for GoDeepApp {
                         self.persist_config();
                     }
 
-                    if ui
-                        .add_enabled(!self.models_loading, egui::Button::new("↻"))
-                        .on_hover_text("Refresh available models")
+                    if !self.models_loading
+                        && toolbar_icon_button(
+                            ui,
+                            ToolbarIcon::Refresh,
+                            pal,
+                            "Refresh available models",
+                        )
                         .clicked()
                     {
                         should_fetch_models = true;
                     }
                     if ui
-                        .selectable_label(self.show_composer_settings, "⚙")
+                        .selectable_label(
+                            self.show_composer_settings,
+                            RichText::new("URL").size(10.5).monospace(),
+                        )
                         .on_hover_text("Endpoint & advanced model options")
                         .clicked()
                     {
@@ -3232,7 +3177,7 @@ impl eframe::App for GoDeepApp {
                 ui.horizontal(|ui| {
                     if let Some(err) = &provider_policy_err {
                         ui.label(
-                            RichText::new(format!("⚠ Org policy: {err}"))
+                            RichText::new(format!("! Org policy: {err}"))
                                 .size(11.0)
                                 .color(pal.red),
                         );
@@ -4106,9 +4051,9 @@ impl eframe::App for GoDeepApp {
                             .add_enabled(
                                 has_tab,
                                 egui::Button::new(if self.split_tab.is_some() {
-                                    "◫ Unsplit"
+                                    "Unsplit"
                                 } else {
-                                    "◫ Split"
+                                    "Split"
                                 }),
                             )
                             .on_hover_text("Toggle side-by-side Split Editor pane")
@@ -4596,6 +4541,7 @@ impl eframe::App for GoDeepApp {
                 ("theme_light", "Theme: Light"),
                 ("open_mcp", "MCP: Inspect Connected Servers & Tools"),
                 ("open_rules", "Rules: View Active Engineering Rules"),
+                ("open_settings", "Settings: Open Settings (Ctrl+,)"),
                 ("toggle_enterprise", "Settings: Toggle Enterprise Modules (Org / Team / Inbox)"),
                 ("open_org", "Enterprise: Open Organization Pack & Seat License"),
                 ("open_team", "Enterprise: Open Dormant Team Chat & LiveKit Huddles"),
@@ -4700,6 +4646,7 @@ impl eframe::App for GoDeepApp {
                     "theme_light" => self.set_theme(ThemeId::Light, ctx),
                     "open_mcp" => self.show_mcp_modal = true,
                     "open_rules" => self.show_rules_modal = true,
+                    "open_settings" => self.show_settings_modal = true,
                     "toggle_enterprise" => {
                         self.config.show_enterprise_features =
                             !self.config.show_enterprise_features;
@@ -5561,6 +5508,123 @@ impl eframe::App for GoDeepApp {
             if let Some(prompt) = agent_prompt_to_run {
                 self.show_inbox_modal = false;
                 self.start_agent_turn(prompt, ctx.clone());
+            }
+        }
+
+        // Dedicated Settings modal (opened from bottom-left Activity Bar gear or Ctrl+,)
+        if self.show_settings_modal {
+            let mut open = true;
+            let mut toggle_public_apis_setting: Option<bool> = None;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("APPEARANCE")
+                            .font(semibold_font(11.0))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    let mut selected_theme = self.theme;
+                    egui::ComboBox::from_id_salt("settings_modal_theme_select")
+                        .selected_text(selected_theme.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for &t in ThemeId::ALL {
+                                ui.selectable_value(&mut selected_theme, t, t.label());
+                            }
+                        });
+                    if selected_theme != self.theme {
+                        self.set_theme(selected_theme, ctx);
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("PLUGINS & INTEGRATIONS")
+                            .font(semibold_font(11.0))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    let mut pub_apis = self.config.public_apis_enabled;
+                    if ui
+                        .checkbox(
+                            &mut pub_apis,
+                            "Public APIs Hub (1,400+ APIs + live probe_api Agent tools)",
+                        )
+                        .on_hover_text("0 prompt tokens when disabled")
+                        .changed()
+                    {
+                        toggle_public_apis_setting = Some(pub_apis);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let mcp_count = self.mcp_status.tools.len();
+                        if ui
+                            .button(format!("MCP Servers ({mcp_count})"))
+                            .clicked()
+                        {
+                            self.show_mcp_modal = true;
+                        }
+                        if ui.button("Engineering Rules").clicked() {
+                            self.show_rules_modal = true;
+                        }
+                        if ui.button("Reindex Workspace").clicked() {
+                            self.reindex_workspace(ctx);
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("ENTERPRISE / TEAM MODULES")
+                            .font(semibold_font(11.0))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.config.show_enterprise_features,
+                            "Show Org Pack, Team Chat & Work Inbox in top bar",
+                        )
+                        .changed()
+                    {
+                        self.persist_config();
+                    }
+                    if self.config.show_enterprise_features {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Org Pack").clicked() {
+                                self.show_org_modal = true;
+                            }
+                            if ui.small_button("Team Chat").clicked() {
+                                self.show_team_modal = true;
+                            }
+                            if ui.small_button("Work Inbox").clicked() {
+                                self.show_inbox_modal = true;
+                            }
+                        });
+                    }
+                });
+            if !open {
+                self.show_settings_modal = false;
+            }
+            if let Some(enable) = toggle_public_apis_setting {
+                self.config.public_apis_enabled = enable;
+                self.persist_config();
+                if enable {
+                    self.public_apis_catalog =
+                        Some(PublicApisCatalog::load_or_starter(&self.root));
+                    self.sync_public_apis_async(ctx.clone());
+                } else {
+                    self.public_apis_catalog = None;
+                    self.public_apis_probe_output = None;
+                    self.public_apis_status.clear();
+                }
             }
         }
 

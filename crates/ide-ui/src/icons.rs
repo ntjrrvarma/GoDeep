@@ -35,7 +35,9 @@ pub fn activity_rail_button(
     badge_dot: Option<Color32>,
 ) -> Response {
     let size = Vec2::new(40.0, 38.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.make_persistent_id(format!("activity_rail_{icon:?}"));
+    let response = ui.interact(rect, id, Sense::click());
     let hovered = response.hovered();
 
     if ui.is_rect_visible(rect) {
@@ -443,6 +445,21 @@ pub fn paint_file_glyph(
     );
 }
 
+/// Draw a crisp 12×12 vector Git branch glyph (replaces missing Unicode `⎇` tofu).
+pub fn paint_git_branch_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let st = Stroke::new(1.3_f32, color);
+    let l = rect.left() + 3.0;
+    let r = rect.right() - 2.5;
+    let t = rect.top() + 2.5;
+    let b = rect.bottom() - 2.5;
+    let mid_y = rect.center().y;
+    painter.line_segment([Pos2::new(l, t + 1.8), Pos2::new(l, b - 1.8)], st);
+    painter.line_segment([Pos2::new(l, mid_y + 1.2), Pos2::new(r, t + 2.2)], st);
+    painter.circle_stroke(Pos2::new(l, t + 1.2), 1.6, st);
+    painter.circle_stroke(Pos2::new(l, b - 1.2), 1.6, st);
+    painter.circle_stroke(Pos2::new(r, t + 1.8), 1.6, st);
+}
+
 /// Draw a crisp 4-point AI spark glyph via two convex diamonds (zero Unicode tofu).
 pub fn paint_ai_spark(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
@@ -731,4 +748,99 @@ pub fn welcome_action_button(
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_button_in_bottom_up_activity_bar_receives_clicks() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::dark();
+        let mut settings_rect = Rect::NOTHING;
+        let mut clicked = false;
+
+        let draw = |ctx: &egui::Context, settings_rect: &mut Rect, clicked: &mut bool| {
+            egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+                ui.label("top");
+            });
+            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                ui.label("status");
+            });
+            egui::SidePanel::left("activity_bar")
+                .resizable(false)
+                .exact_width(48.0)
+                .frame(egui::Frame::default().fill(pal.rail).inner_margin(4))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        for icon in [
+                            ActivityIcon::Explorer,
+                            ActivityIcon::Search,
+                            ActivityIcon::Git,
+                            ActivityIcon::History,
+                            ActivityIcon::Extensions,
+                            ActivityIcon::Debug,
+                        ] {
+                            let _ = activity_rail_button(ui, icon, false, None, pal, "tip", None);
+                            ui.add_space(4.0);
+                        }
+                        ui.allocate_ui_with_layout(
+                            ui.available_size(),
+                            egui::Layout::bottom_up(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(2.0);
+                                let r = activity_rail_button(
+                                    ui,
+                                    ActivityIcon::Settings,
+                                    false,
+                                    None,
+                                    pal,
+                                    "Settings",
+                                    None,
+                                );
+                                *settings_rect = r.rect;
+                                if r.clicked() {
+                                    *clicked = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("center");
+            });
+        };
+
+        // Frame 1: measure layout
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| draw(ctx, &mut settings_rect, &mut clicked));
+        eprintln!("SETTINGS RECT: {settings_rect:?}");
+
+        // Frame 2: pointer down at settings center
+        let pos = settings_rect.center();
+        raw.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw.clone(), |ctx| draw(ctx, &mut settings_rect, &mut clicked));
+
+        // Frame 3: pointer up at settings center
+        raw.events = vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = ctx.run(raw, |ctx| draw(ctx, &mut settings_rect, &mut clicked));
+        assert!(clicked, "Settings button click was NOT registered! rect={settings_rect:?}");
+    }
 }
