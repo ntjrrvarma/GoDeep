@@ -1,153 +1,67 @@
-//! Built-in VS Code / Zed-inspired color themes for GoDeep (`v0.8`).
+//! Clean, neutral System / Dark / Light color themes for GoDeep.
+//!
+//! Uses calm neutral graphite surfaces in Dark mode (VS Code Dark Modern / Cursor
+//! aesthetic) and crisp neutral surfaces in Light mode, with automatic OS theme
+//! tracking in System Default mode.
 
-use eframe::egui::{self, Color32, Stroke, Visuals};
+use eframe::egui::{self, Color32, Stroke, Theme, Visuals};
 
-/// Named color theme identifiers persisted in `.godeep/config.json`.
+/// User-selectable appearance mode persisted in `.godeep/config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeId {
-    Obsidian,
-    TokyoNight,
-    CatppuccinMocha,
-    NordFrost,
-    GruvboxDark,
-    CleanLight,
+    System,
+    Dark,
+    Light,
 }
 
 impl ThemeId {
-    pub const ALL: &'static [ThemeId] = &[
-        ThemeId::Obsidian,
-        ThemeId::TokyoNight,
-        ThemeId::CatppuccinMocha,
-        ThemeId::NordFrost,
-        ThemeId::GruvboxDark,
-        ThemeId::CleanLight,
-    ];
+    pub const ALL: &'static [ThemeId] = &[ThemeId::System, ThemeId::Dark, ThemeId::Light];
 
     pub fn id(self) -> &'static str {
         match self {
-            Self::Obsidian => "obsidian",
-            Self::TokyoNight => "tokyo_night",
-            Self::CatppuccinMocha => "catppuccin_mocha",
-            Self::NordFrost => "nord_frost",
-            Self::GruvboxDark => "gruvbox_dark",
-            Self::CleanLight => "clean_light",
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Obsidian => "Obsidian Dark",
-            Self::TokyoNight => "Tokyo Night",
-            Self::CatppuccinMocha => "Catppuccin Mocha",
-            Self::NordFrost => "Nord Frost",
-            Self::GruvboxDark => "Gruvbox Dark",
-            Self::CleanLight => "Clean Light",
+            Self::System => "System Default",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
         }
     }
 
     pub fn from_id(id: &str) -> Self {
         match id.trim().to_ascii_lowercase().as_str() {
-            "tokyo_night" | "tokyo-night" => Self::TokyoNight,
-            "catppuccin_mocha" | "catppuccin" => Self::CatppuccinMocha,
-            "nord_frost" | "nord" => Self::NordFrost,
-            "gruvbox_dark" | "gruvbox" => Self::GruvboxDark,
-            "clean_light" | "light" => Self::CleanLight,
-            _ => Self::Obsidian,
+            "dark" | "obsidian" | "tokyo_night" | "catppuccin_mocha" | "nord_frost"
+            | "gruvbox_dark" => Self::Dark,
+            "light" | "clean_light" => Self::Light,
+            _ => Self::System,
         }
     }
 
-    pub fn palette(self) -> ThemePalette {
+    /// Resolve whether this theme should render dark using the OS system theme.
+    pub fn resolves_dark(self, system_theme: Option<Theme>) -> bool {
         match self {
-            Self::Obsidian => ThemePalette {
-                is_dark: true,
-                canvas: Color32::from_rgb(11, 15, 23),
-                panel: Color32::from_rgb(16, 21, 31),
-                rail: Color32::from_rgb(13, 17, 26),
-                card: Color32::from_rgb(24, 31, 45),
-                border: Color32::from_rgb(38, 48, 68),
-                text: Color32::from_rgb(226, 232, 240),
-                muted: Color32::from_rgb(139, 149, 167),
-                accent: Color32::from_rgb(56, 189, 248),
-                green: Color32::from_rgb(52, 211, 153),
-                amber: Color32::from_rgb(251, 191, 36),
-                red: Color32::from_rgb(248, 113, 113),
-            },
-            Self::TokyoNight => ThemePalette {
-                is_dark: true,
-                canvas: Color32::from_rgb(26, 27, 38),
-                panel: Color32::from_rgb(22, 22, 30),
-                rail: Color32::from_rgb(18, 19, 26),
-                card: Color32::from_rgb(36, 40, 59),
-                border: Color32::from_rgb(52, 59, 88),
-                text: Color32::from_rgb(192, 202, 245),
-                muted: Color32::from_rgb(120, 129, 164),
-                accent: Color32::from_rgb(122, 162, 247),
-                green: Color32::from_rgb(158, 206, 106),
-                amber: Color32::from_rgb(224, 175, 104),
-                red: Color32::from_rgb(247, 118, 142),
-            },
-            Self::CatppuccinMocha => ThemePalette {
-                is_dark: true,
-                canvas: Color32::from_rgb(30, 30, 46),
-                panel: Color32::from_rgb(24, 24, 37),
-                rail: Color32::from_rgb(17, 17, 27),
-                card: Color32::from_rgb(49, 50, 68),
-                border: Color32::from_rgb(69, 71, 90),
-                text: Color32::from_rgb(205, 214, 244),
-                muted: Color32::from_rgb(166, 173, 200),
-                accent: Color32::from_rgb(137, 180, 250),
-                green: Color32::from_rgb(166, 227, 161),
-                amber: Color32::from_rgb(249, 226, 175),
-                red: Color32::from_rgb(243, 139, 168),
-            },
-            Self::NordFrost => ThemePalette {
-                is_dark: true,
-                canvas: Color32::from_rgb(46, 52, 64),
-                panel: Color32::from_rgb(36, 41, 51),
-                rail: Color32::from_rgb(30, 34, 42),
-                card: Color32::from_rgb(59, 66, 82),
-                border: Color32::from_rgb(76, 86, 106),
-                text: Color32::from_rgb(236, 239, 244),
-                muted: Color32::from_rgb(160, 172, 192),
-                accent: Color32::from_rgb(136, 192, 208),
-                green: Color32::from_rgb(163, 190, 140),
-                amber: Color32::from_rgb(235, 203, 139),
-                red: Color32::from_rgb(191, 97, 106),
-            },
-            Self::GruvboxDark => ThemePalette {
-                is_dark: true,
-                canvas: Color32::from_rgb(40, 40, 40),
-                panel: Color32::from_rgb(29, 32, 33),
-                rail: Color32::from_rgb(22, 24, 25),
-                card: Color32::from_rgb(60, 56, 54),
-                border: Color32::from_rgb(80, 73, 69),
-                text: Color32::from_rgb(235, 219, 178),
-                muted: Color32::from_rgb(168, 153, 132),
-                accent: Color32::from_rgb(254, 128, 25),
-                green: Color32::from_rgb(184, 187, 38),
-                amber: Color32::from_rgb(250, 189, 47),
-                red: Color32::from_rgb(251, 73, 52),
-            },
-            Self::CleanLight => ThemePalette {
-                is_dark: false,
-                canvas: Color32::from_rgb(252, 253, 255),
-                panel: Color32::from_rgb(241, 245, 249),
-                rail: Color32::from_rgb(226, 232, 240),
-                card: Color32::from_rgb(255, 255, 255),
-                border: Color32::from_rgb(203, 213, 225),
-                text: Color32::from_rgb(15, 23, 42),
-                muted: Color32::from_rgb(100, 116, 139),
-                accent: Color32::from_rgb(2, 132, 199),
-                green: Color32::from_rgb(5, 150, 105),
-                amber: Color32::from_rgb(217, 119, 6),
-                red: Color32::from_rgb(220, 38, 38),
-            },
+            Self::Dark => true,
+            Self::Light => false,
+            Self::System => !matches!(system_theme, Some(Theme::Light)),
+        }
+    }
+
+    pub fn palette(self, system_theme: Option<Theme>) -> ThemePalette {
+        if self.resolves_dark(system_theme) {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
         }
     }
 }
 
 /// Resolved semantic color tokens for the active IDE theme.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub is_dark: bool,
     pub canvas: Color32,
@@ -163,9 +77,47 @@ pub struct ThemePalette {
     pub red: Color32,
 }
 
-/// Apply `theme` cleanly to the global `egui::Context`.
+impl ThemePalette {
+    /// Calm neutral graphite palette (VS Code Dark Modern / Cursor style — zero blue cast).
+    pub const fn dark() -> Self {
+        Self {
+            is_dark: true,
+            canvas: Color32::from_rgb(30, 30, 30),      // #1E1E1E
+            panel: Color32::from_rgb(24, 24, 24),       // #181818
+            rail: Color32::from_rgb(20, 20, 20),        // #141414
+            card: Color32::from_rgb(37, 37, 38),        // #252526
+            border: Color32::from_rgb(51, 51, 51),      // #333333
+            text: Color32::from_rgb(228, 228, 231),     // #E4E4E7
+            muted: Color32::from_rgb(142, 142, 147),    // #8E8E93
+            accent: Color32::from_rgb(96, 165, 250),    // #60A5FA (clean subtle accent)
+            green: Color32::from_rgb(74, 222, 128),     // #4ADE80
+            amber: Color32::from_rgb(251, 191, 36),     // #FBBF24
+            red: Color32::from_rgb(248, 113, 113),      // #F87171
+        }
+    }
+
+    /// Crisp neutral daylight palette (VS Code Light Modern / macOS style).
+    pub const fn light() -> Self {
+        Self {
+            is_dark: false,
+            canvas: Color32::from_rgb(255, 255, 255),   // #FFFFFF
+            panel: Color32::from_rgb(245, 245, 245),    // #F5F5F5
+            rail: Color32::from_rgb(236, 236, 236),     // #ECECEC
+            card: Color32::from_rgb(250, 250, 250),     // #FAFAFA
+            border: Color32::from_rgb(218, 218, 222),   // #DADADE
+            text: Color32::from_rgb(24, 24, 27),        // #18181B
+            muted: Color32::from_rgb(113, 113, 122),    // #71717A
+            accent: Color32::from_rgb(37, 99, 235),     // #2563EB
+            green: Color32::from_rgb(22, 163, 74),      // #16A34A
+            amber: Color32::from_rgb(217, 119, 6),      // #D97706
+            red: Color32::from_rgb(220, 38, 38),        // #DC2626
+        }
+    }
+}
+
+/// Apply `theme` cleanly to the global `egui::Context`, respecting the OS theme in System mode.
 pub fn apply_theme(ctx: &egui::Context, theme: ThemeId) -> ThemePalette {
-    let p = theme.palette();
+    let p = theme.palette(ctx.system_theme());
     let mut visuals = if p.is_dark {
         Visuals::dark()
     } else {
@@ -181,16 +133,13 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemeId) -> ThemePalette {
     visuals.widgets.inactive.bg_fill = p.card;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.bg_fill = if p.is_dark {
-        Color32::from_rgb(
-            p.card.r().saturating_add(14),
-            p.card.g().saturating_add(16),
-            p.card.b().saturating_add(20),
-        )
+        Color32::from_rgb(48, 48, 50)
     } else {
-        Color32::from_rgb(226, 232, 240)
+        Color32::from_rgb(232, 232, 236)
     };
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 64);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 54);
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
     visuals.window_stroke = Stroke::new(1.0_f32, p.border);
     ctx.set_visuals(visuals);
@@ -206,6 +155,8 @@ mod tests {
         for &theme in ThemeId::ALL {
             assert_eq!(ThemeId::from_id(theme.id()), theme);
         }
-        assert_eq!(ThemeId::from_id("unknown"), ThemeId::Obsidian);
+        assert_eq!(ThemeId::from_id("unknown"), ThemeId::System);
+        assert!(ThemeId::System.resolves_dark(Some(Theme::Dark)));
+        assert!(!ThemeId::System.resolves_dark(Some(Theme::Light)));
     }
 }

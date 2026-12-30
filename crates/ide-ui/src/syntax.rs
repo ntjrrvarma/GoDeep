@@ -6,13 +6,36 @@
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{Color32, FontId, TextFormat};
 
-const FG_DEFAULT: Color32 = Color32::from_rgb(230, 235, 245);
-const FG_KEYWORD: Color32 = Color32::from_rgb(192, 132, 252);
-const FG_TYPE: Color32 = Color32::from_rgb(56, 189, 248);
-const FG_STRING: Color32 = Color32::from_rgb(134, 239, 172);
-const FG_NUMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const FG_COMMENT: Color32 = Color32::from_rgb(100, 116, 139);
-const FG_HEADING: Color32 = Color32::from_rgb(52, 211, 153);
+#[derive(Clone, Copy)]
+struct SyntaxColors {
+    default: Color32,
+    keyword: Color32,
+    ty: Color32,
+    string: Color32,
+    number: Color32,
+    comment: Color32,
+    heading: Color32,
+}
+
+const DARK_SYNTAX: SyntaxColors = SyntaxColors {
+    default: Color32::from_rgb(228, 228, 231),
+    keyword: Color32::from_rgb(197, 134, 192),
+    ty: Color32::from_rgb(78, 201, 176),
+    string: Color32::from_rgb(206, 145, 120),
+    number: Color32::from_rgb(181, 206, 168),
+    comment: Color32::from_rgb(106, 153, 85),
+    heading: Color32::from_rgb(86, 156, 214),
+};
+
+const LIGHT_SYNTAX: SyntaxColors = SyntaxColors {
+    default: Color32::from_rgb(24, 24, 27),
+    keyword: Color32::from_rgb(147, 51, 234),
+    ty: Color32::from_rgb(15, 118, 110),
+    string: Color32::from_rgb(180, 83, 9),
+    number: Color32::from_rgb(21, 128, 61),
+    comment: Color32::from_rgb(113, 113, 122),
+    heading: Color32::from_rgb(29, 78, 216),
+};
 
 fn fmt(color: Color32) -> TextFormat {
     TextFormat {
@@ -22,8 +45,14 @@ fn fmt(color: Color32) -> TextFormat {
     }
 }
 
-/// Highlight `code` according to file extension `ext` (e.g. `"rs"`, `"ts"`, `"py"`, `"toml"`).
+/// Highlight `code` according to file extension `ext` (defaults to dark palette).
 pub fn highlight_to_layout_job(code: &str, ext: &str) -> LayoutJob {
+    highlight_to_layout_job_themed(code, ext, true)
+}
+
+/// Highlight `code` according to file extension `ext` and active Dark/Light theme.
+pub fn highlight_to_layout_job_themed(code: &str, ext: &str, is_dark: bool) -> LayoutJob {
+    let colors = if is_dark { DARK_SYNTAX } else { LIGHT_SYNTAX };
     let mut job = LayoutJob::default();
     let ext = ext.to_ascii_lowercase();
 
@@ -38,20 +67,26 @@ pub fn highlight_to_layout_job(code: &str, ext: &str) -> LayoutJob {
     for line in code.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if is_markdown && trimmed.starts_with('#') {
-            job.append(line, 0.0, fmt(FG_HEADING));
+            job.append(line, 0.0, fmt(colors.heading));
             continue;
         }
         if is_toml && trimmed.starts_with('[') {
-            job.append(line, 0.0, fmt(FG_TYPE));
+            job.append(line, 0.0, fmt(colors.ty));
             continue;
         }
-        highlight_line(&mut job, line, slash_comments, hash_comments);
+        highlight_line(&mut job, line, slash_comments, hash_comments, colors);
     }
 
     job
 }
 
-fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_comments: bool) {
+fn highlight_line(
+    job: &mut LayoutJob,
+    line: &str,
+    slash_comments: bool,
+    hash_comments: bool,
+    colors: SyntaxColors,
+) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -61,11 +96,11 @@ fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_co
 
         // Line comments
         if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            job.append(&line[i..], 0.0, fmt(FG_COMMENT));
+            job.append(&line[i..], 0.0, fmt(colors.comment));
             return;
         }
         if hash_comments && b == b'#' {
-            job.append(&line[i..], 0.0, fmt(FG_COMMENT));
+            job.append(&line[i..], 0.0, fmt(colors.comment));
             return;
         }
 
@@ -84,7 +119,7 @@ fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_co
                     break;
                 }
             }
-            job.append(&line[start..i], 0.0, fmt(FG_STRING));
+            job.append(&line[start..i], 0.0, fmt(colors.string));
             continue;
         }
 
@@ -97,11 +132,11 @@ fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_co
             }
             let ident = &line[start..i];
             let color = if is_keyword(ident) {
-                FG_KEYWORD
+                colors.keyword
             } else if is_builtin_type(ident) {
-                FG_TYPE
+                colors.ty
             } else {
-                FG_DEFAULT
+                colors.default
             };
             job.append(ident, 0.0, fmt(color));
             continue;
@@ -116,7 +151,7 @@ fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_co
             {
                 i += 1;
             }
-            job.append(&line[start..i], 0.0, fmt(FG_NUMBER));
+            job.append(&line[start..i], 0.0, fmt(colors.number));
             continue;
         }
 
@@ -124,7 +159,7 @@ fn highlight_line(job: &mut LayoutJob, line: &str, slash_comments: bool, hash_co
         let start = i;
         let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
-        job.append(&line[start..i], 0.0, fmt(FG_DEFAULT));
+        job.append(&line[start..i], 0.0, fmt(colors.default));
     }
 }
 
@@ -223,11 +258,15 @@ mod tests {
         let sample = "pub fn main() -> Result<(), String> {\n    let count = 42; // answer\n    println!(\"hi\");\n    Ok(())\n}\n";
         let job = highlight_to_layout_job(sample, "rs");
         assert_eq!(job.text, sample);
-        assert!(job.sections.iter().any(|s| s.format.color == FG_KEYWORD));
-        assert!(job.sections.iter().any(|s| s.format.color == FG_TYPE));
-        assert!(job.sections.iter().any(|s| s.format.color == FG_NUMBER));
-        assert!(job.sections.iter().any(|s| s.format.color == FG_STRING));
-        assert!(job.sections.iter().any(|s| s.format.color == FG_COMMENT));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.keyword));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.ty));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.number));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.string));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.comment));
+
+        let light_job = highlight_to_layout_job_themed(sample, "rs", false);
+        assert_eq!(light_job.text, sample);
+        assert!(light_job.sections.iter().any(|s| s.format.color == LIGHT_SYNTAX.keyword));
     }
 
     #[test]
@@ -235,12 +274,12 @@ mod tests {
         let toml = "[package]\nname = \"godeep\"\n# comment\n";
         let job = highlight_to_layout_job(toml, "toml");
         assert_eq!(job.text, toml);
-        assert!(job.sections.iter().any(|s| s.format.color == FG_TYPE));
-        assert!(job.sections.iter().any(|s| s.format.color == FG_COMMENT));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.ty));
+        assert!(job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.comment));
 
         let md = "# GoDeep\nHello world\n";
         let md_job = highlight_to_layout_job(md, "md");
         assert_eq!(md_job.text, md);
-        assert!(md_job.sections.iter().any(|s| s.format.color == FG_HEADING));
+        assert!(md_job.sections.iter().any(|s| s.format.color == DARK_SYNTAX.heading));
     }
 }

@@ -49,14 +49,11 @@ use crate::marketplace::{
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{apply_theme, ThemeId, ThemePalette};
 
-const BG_CANVAS: Color32 = Color32::from_rgb(12, 14, 18);
-const BG_PANEL: Color32 = Color32::from_rgb(19, 23, 32);
-const BG_CARD: Color32 = Color32::from_rgb(25, 31, 43);
-const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
-const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
+const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
+const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
-const MUTED: Color32 = Color32::from_rgb(139, 149, 167);
+const MUTED: Color32 = Color32::from_rgb(142, 142, 147);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -1521,6 +1518,13 @@ impl eframe::App for GoDeepApp {
         self.drain_messages(ctx);
         self.handle_shortcuts(ctx);
 
+        // Live-adapt when OS theme switches in System Default mode.
+        if self.theme == ThemeId::System {
+            let expected = self.theme.palette(ctx.system_theme());
+            if expected.is_dark != self.palette.is_dark {
+                self.palette = apply_theme(ctx, self.theme);
+            }
+        }
         let pal = self.palette;
 
         // Slim VS Code / Zed-style Top Command Bar
@@ -1930,7 +1934,7 @@ impl eframe::App for GoDeepApp {
                         if let Some(del_path) = self.delete_confirm_path.clone() {
                             ui.add_space(4.0);
                             egui::Frame::group(ui.style())
-                                .fill(BG_CARD)
+                                .fill(pal.card)
                                 .inner_margin(6)
                                 .show(ui, |ui| {
                                     ui.label(
@@ -2618,7 +2622,7 @@ impl eframe::App for GoDeepApp {
                                 }
                                 for cp in &self.checkpoints {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CARD)
+                                        .fill(pal.card)
                                         .inner_margin(6)
                                         .show(ui, |ui| {
                                             ui.label(RichText::new(&cp.path).monospace().strong());
@@ -2906,7 +2910,7 @@ impl eframe::App for GoDeepApp {
                             match entry {
                                 ComposerEntry::User(text) => {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CARD)
+                                        .fill(pal.card)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
                                             ui.label(RichText::new("You").strong().color(ACCENT));
@@ -2915,7 +2919,7 @@ impl eframe::App for GoDeepApp {
                                 }
                                 ComposerEntry::AssistantStream(text) => {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CANVAS)
+                                        .fill(pal.canvas)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
                                             ui.label(text);
@@ -2924,7 +2928,7 @@ impl eframe::App for GoDeepApp {
                                 ComposerEntry::ToolCall(text)
                                 | ComposerEntry::ToolObservation(text) => {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CARD)
+                                        .fill(pal.card)
                                         .inner_margin(6)
                                         .show(ui, |ui| {
                                             ui.label(
@@ -2937,7 +2941,7 @@ impl eframe::App for GoDeepApp {
                                 }
                                 ComposerEntry::Error(err) => {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CARD)
+                                        .fill(pal.card)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
                                             ui.label(RichText::new(err).color(RED).monospace());
@@ -2945,7 +2949,7 @@ impl eframe::App for GoDeepApp {
                                 }
                                 ComposerEntry::Diff { edit, decision } => {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CANVAS)
+                                        .fill(pal.canvas)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -3202,7 +3206,7 @@ impl eframe::App for GoDeepApp {
             egui::TopBottomPanel::bottom("problems_drawer")
                 .resizable(true)
                 .default_height(175.0)
-                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -3306,7 +3310,7 @@ impl eframe::App for GoDeepApp {
             egui::TopBottomPanel::bottom("debug_drawer")
                 .resizable(true)
                 .default_height(185.0)
-                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -3471,7 +3475,7 @@ impl eframe::App for GoDeepApp {
             egui::TopBottomPanel::bottom("search_drawer")
                 .resizable(true)
                 .default_height(170.0)
-                .frame(egui::Frame::default().fill(BG_PANEL).inner_margin(8))
+                .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -3644,7 +3648,7 @@ impl eframe::App for GoDeepApp {
                         let count = parse_conflict_markers(&tab.content).len();
                         ui.add_space(4.0);
                         egui::Frame::group(ui.style())
-                            .fill(BG_CARD)
+                            .fill(pal.card)
                             .inner_margin(6)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -3675,7 +3679,7 @@ impl eframe::App for GoDeepApp {
                 if self.show_inline_bar {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(BG_CARD)
+                        .fill(pal.card)
                         .inner_margin(6)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -4041,12 +4045,9 @@ impl eframe::App for GoDeepApp {
                 ("toggle_debug", "Debug: Toggle DAP Debugger Drawer"),
                 ("toggle_problems", "View: Toggle Problems / LSP Diagnostics"),
                 ("reindex", "Workspace: Reindex Files & Symbols"),
-                ("theme_obsidian", "Theme: Switch to Obsidian Dark"),
-                ("theme_tokyo", "Theme: Switch to Tokyo Night"),
-                ("theme_catppuccin", "Theme: Switch to Catppuccin Mocha"),
-                ("theme_nord", "Theme: Switch to Nord Frost"),
-                ("theme_gruvbox", "Theme: Switch to Gruvbox Dark"),
-                ("theme_light", "Theme: Switch to Clean Light"),
+                ("theme_system", "Theme: System Default (Auto Dark/Light)"),
+                ("theme_dark", "Theme: Dark"),
+                ("theme_light", "Theme: Light"),
                 ("open_mcp", "MCP: Inspect Connected Servers & Tools"),
                 ("open_rules", "Rules: View Active Engineering Rules"),
                 ("toggle_enterprise", "Settings: Toggle Enterprise Modules (Org / Team / Inbox)"),
@@ -4148,12 +4149,9 @@ impl eframe::App for GoDeepApp {
                     "toggle_debug" => self.show_debug_drawer = !self.show_debug_drawer,
                     "toggle_problems" => self.show_problems = !self.show_problems,
                     "reindex" => self.reindex_workspace(ctx),
-                    "theme_obsidian" => self.set_theme(ThemeId::Obsidian, ctx),
-                    "theme_tokyo" => self.set_theme(ThemeId::TokyoNight, ctx),
-                    "theme_catppuccin" => self.set_theme(ThemeId::CatppuccinMocha, ctx),
-                    "theme_nord" => self.set_theme(ThemeId::NordFrost, ctx),
-                    "theme_gruvbox" => self.set_theme(ThemeId::GruvboxDark, ctx),
-                    "theme_light" => self.set_theme(ThemeId::CleanLight, ctx),
+                    "theme_system" => self.set_theme(ThemeId::System, ctx),
+                    "theme_dark" => self.set_theme(ThemeId::Dark, ctx),
+                    "theme_light" => self.set_theme(ThemeId::Light, ctx),
                     "open_mcp" => self.show_mcp_modal = true,
                     "open_rules" => self.show_rules_modal = true,
                     "toggle_enterprise" => {
@@ -4438,7 +4436,7 @@ impl eframe::App for GoDeepApp {
                                 }
                                 for hunk in &hunks {
                                     egui::Frame::group(ui.style())
-                                        .fill(BG_CARD)
+                                        .fill(pal.card)
                                         .inner_margin(6)
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -4900,7 +4898,7 @@ impl eframe::App for GoDeepApp {
                                     }
                                 };
                                 egui::Frame::group(ui.style())
-                                    .fill(BG_CARD)
+                                    .fill(pal.card)
                                     .inner_margin(6)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
@@ -5196,8 +5194,9 @@ fn render_code_editor_pane(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_string();
+    let is_dark = pal.is_dark;
     let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
-        let mut job = crate::syntax::highlight_to_layout_job(text, &ext);
+        let mut job = crate::syntax::highlight_to_layout_job_themed(text, &ext, is_dark);
         job.wrap.max_width = f32::INFINITY;
         ui.fonts(|f| f.layout_job(job))
     };

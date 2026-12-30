@@ -155,65 +155,35 @@ pub fn builtin_catalog() -> Vec<ExtensionEntry> {
                 args: &["mcp-server-fetch"],
             },
         },
-        // --- Color Themes ---
+        // --- Appearance Modes ---
         ExtensionEntry {
-            id: "theme-obsidian",
-            name: "Obsidian Dark",
+            id: "theme-system",
+            name: "System Default",
             author: "GoDeep",
-            description: "Default Deep Obsidian canvas with luminous Electric Cyan accents.",
+            description: "Automatically matches your Windows or macOS Dark/Light appearance.",
             kind: ExtensionKind::Theme,
             payload: ExtensionPayload::Theme {
-                theme: ThemeId::Obsidian,
+                theme: ThemeId::System,
             },
         },
         ExtensionEntry {
-            id: "theme-tokyo-night",
-            name: "Tokyo Night",
+            id: "theme-dark",
+            name: "Neutral Dark",
             author: "GoDeep",
-            description: "Deep indigo night palette inspired by Tokyo neon signage.",
+            description: "Calm, neutral graphite dark mode inspired by VS Code Dark Modern.",
             kind: ExtensionKind::Theme,
             payload: ExtensionPayload::Theme {
-                theme: ThemeId::TokyoNight,
+                theme: ThemeId::Dark,
             },
         },
         ExtensionEntry {
-            id: "theme-catppuccin",
-            name: "Catppuccin Mocha",
+            id: "theme-light",
+            name: "Neutral Light",
             author: "GoDeep",
-            description: "Soothing pastel-on-mocha dark palette for long coding sessions.",
+            description: "Crisp, high-contrast neutral daylight mode for bright workspaces.",
             kind: ExtensionKind::Theme,
             payload: ExtensionPayload::Theme {
-                theme: ThemeId::CatppuccinMocha,
-            },
-        },
-        ExtensionEntry {
-            id: "theme-nord",
-            name: "Nord Frost",
-            author: "GoDeep",
-            description: "Arctic bluish-slate surfaces with crisp frost cyan highlights.",
-            kind: ExtensionKind::Theme,
-            payload: ExtensionPayload::Theme {
-                theme: ThemeId::NordFrost,
-            },
-        },
-        ExtensionEntry {
-            id: "theme-gruvbox",
-            name: "Gruvbox Dark",
-            author: "GoDeep",
-            description: "Warm retro charcoal canvas with Rust-orange and ochre accents.",
-            kind: ExtensionKind::Theme,
-            payload: ExtensionPayload::Theme {
-                theme: ThemeId::GruvboxDark,
-            },
-        },
-        ExtensionEntry {
-            id: "theme-clean-light",
-            name: "Clean Light",
-            author: "GoDeep",
-            description: "High-contrast crisp daylight theme for bright workspaces.",
-            kind: ExtensionKind::Theme,
-            payload: ExtensionPayload::Theme {
-                theme: ThemeId::CleanLight,
+                theme: ThemeId::Light,
             },
         },
         // --- LSP Language Packs ---

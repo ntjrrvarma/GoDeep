@@ -31,7 +31,7 @@ pub struct WorkspaceConfig {
 }
 
 fn default_theme() -> String {
-    "obsidian".to_string()
+    "system".to_string()
 }
 
 fn default_provider() -> String {
