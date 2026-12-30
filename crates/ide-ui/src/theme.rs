@@ -8,6 +8,8 @@ pub enum ThemeId {
     Obsidian,
     TokyoNight,
     CatppuccinMocha,
+    NordFrost,
+    GruvboxDark,
     CleanLight,
 }
 
@@ -16,6 +18,8 @@ impl ThemeId {
         ThemeId::Obsidian,
         ThemeId::TokyoNight,
         ThemeId::CatppuccinMocha,
+        ThemeId::NordFrost,
+        ThemeId::GruvboxDark,
         ThemeId::CleanLight,
     ];
 
@@ -24,6 +28,8 @@ impl ThemeId {
             Self::Obsidian => "obsidian",
             Self::TokyoNight => "tokyo_night",
             Self::CatppuccinMocha => "catppuccin_mocha",
+            Self::NordFrost => "nord_frost",
+            Self::GruvboxDark => "gruvbox_dark",
             Self::CleanLight => "clean_light",
         }
     }
@@ -33,6 +39,8 @@ impl ThemeId {
             Self::Obsidian => "Obsidian Dark",
             Self::TokyoNight => "Tokyo Night",
             Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::NordFrost => "Nord Frost",
+            Self::GruvboxDark => "Gruvbox Dark",
             Self::CleanLight => "Clean Light",
         }
     }
@@ -41,6 +49,8 @@ impl ThemeId {
         match id.trim().to_ascii_lowercase().as_str() {
             "tokyo_night" | "tokyo-night" => Self::TokyoNight,
             "catppuccin_mocha" | "catppuccin" => Self::CatppuccinMocha,
+            "nord_frost" | "nord" => Self::NordFrost,
+            "gruvbox_dark" | "gruvbox" => Self::GruvboxDark,
             "clean_light" | "light" => Self::CleanLight,
             _ => Self::Obsidian,
         }
@@ -89,6 +99,34 @@ impl ThemeId {
                 green: Color32::from_rgb(166, 227, 161),
                 amber: Color32::from_rgb(249, 226, 175),
                 red: Color32::from_rgb(243, 139, 168),
+            },
+            Self::NordFrost => ThemePalette {
+                is_dark: true,
+                canvas: Color32::from_rgb(46, 52, 64),
+                panel: Color32::from_rgb(36, 41, 51),
+                rail: Color32::from_rgb(30, 34, 42),
+                card: Color32::from_rgb(59, 66, 82),
+                border: Color32::from_rgb(76, 86, 106),
+                text: Color32::from_rgb(236, 239, 244),
+                muted: Color32::from_rgb(160, 172, 192),
+                accent: Color32::from_rgb(136, 192, 208),
+                green: Color32::from_rgb(163, 190, 140),
+                amber: Color32::from_rgb(235, 203, 139),
+                red: Color32::from_rgb(191, 97, 106),
+            },
+            Self::GruvboxDark => ThemePalette {
+                is_dark: true,
+                canvas: Color32::from_rgb(40, 40, 40),
+                panel: Color32::from_rgb(29, 32, 33),
+                rail: Color32::from_rgb(22, 24, 25),
+                card: Color32::from_rgb(60, 56, 54),
+                border: Color32::from_rgb(80, 73, 69),
+                text: Color32::from_rgb(235, 219, 178),
+                muted: Color32::from_rgb(168, 153, 132),
+                accent: Color32::from_rgb(254, 128, 25),
+                green: Color32::from_rgb(184, 187, 38),
+                amber: Color32::from_rgb(250, 189, 47),
+                red: Color32::from_rgb(251, 73, 52),
             },
             Self::CleanLight => ThemePalette {
                 is_dark: false,

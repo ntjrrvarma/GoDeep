@@ -6,6 +6,7 @@
 pub mod app;
 pub mod config;
 pub mod dap;
+pub mod marketplace;
 pub mod platform;
 pub mod syntax;
 pub mod theme;

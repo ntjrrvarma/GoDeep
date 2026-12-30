@@ -38,6 +38,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{resolve_provider_config, WorkspaceConfig};
 use crate::dap::{default_dap_adapter_for_file, DapClient, DapEvent, StackFrameInfo};
+use crate::marketplace::{
+    builtin_catalog, install_agent_skill, install_mcp_server, is_binary_on_path,
+    is_mcp_server_installed, is_skill_installed, uninstall_agent_skill, uninstall_mcp_server,
+    ExtensionPayload, MarketplaceFilter,
+};
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{apply_theme, ThemeId, ThemePalette};
 
@@ -56,6 +61,7 @@ enum SidebarTab {
     Search,
     Git,
     Checkpoints,
+    Marketplace,
     Settings,
 }
 
@@ -195,15 +201,21 @@ pub struct GoDeepApp {
     command_palette_query: String,
     command_palette_focus: bool,
 
-    // Multi-tab editor, Find/Replace (Cmd/Ctrl+F) & inline edit
+    // Multi-tab editor, Split pane (v1.0), Find/Replace (Cmd/Ctrl+F) & inline edit
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
+    split_tab: Option<usize>,
+    show_outline: bool,
     show_find_bar: bool,
     find_query: String,
     replace_query: String,
     find_focus: bool,
     show_inline_bar: bool,
     inline_prompt: String,
+
+    // Native Extensions Marketplace (v0.9)
+    marketplace_query: String,
+    marketplace_filter: MarketplaceFilter,
 
     // Search drawer
     search_query: String,
@@ -341,12 +353,16 @@ impl GoDeepApp {
             command_palette_focus: false,
             tabs: Vec::new(),
             active_tab: None,
+            split_tab: None,
+            show_outline: true,
             show_find_bar: false,
             find_query: String::new(),
             replace_query: String::new(),
             find_focus: false,
             show_inline_bar: false,
             inline_prompt: String::new(),
+            marketplace_query: String::new(),
+            marketplace_filter: MarketplaceFilter::All,
             search_query: String::new(),
             show_search_drawer: false,
             search_hits: Vec::new(),
@@ -461,6 +477,7 @@ impl GoDeepApp {
         self.checkpoints = CheckpointStore::new(&new_root).list();
         self.tabs.clear();
         self.active_tab = None;
+        self.split_tab = None;
         self.pinned_files.clear();
         self.lsp = spawn_lsp_manager(&self.rt, &self.tx, ctx.clone(), new_root.clone());
         self.lsp_doc_versions.clear();
@@ -1631,9 +1648,18 @@ impl eframe::App for GoDeepApp {
                             || "no index".to_string(),
                             |i| format!("{} files · {} syms", i.file_count(), i.symbol_count()),
                         );
+                        let active_meta = self
+                            .active_tab
+                            .and_then(|i| self.tabs.get(i))
+                            .map(|t| {
+                                let lines = t.content.lines().count().max(1);
+                                let lang = display_language_for_path(&t.path);
+                                format!("{lang} · {lines} ln · UTF-8 · ")
+                            })
+                            .unwrap_or_default();
                         ui.label(
                             RichText::new(format!(
-                                "{} · {}/{} · {}",
+                                "{active_meta}{} · {}/{} · {}",
                                 self.theme.label(),
                                 self.platform.os,
                                 self.platform.arch,
@@ -1659,6 +1685,7 @@ impl eframe::App for GoDeepApp {
                         (SidebarTab::Search, "🔍", "Search Workspace"),
                         (SidebarTab::Git, "⎇", "Source Control"),
                         (SidebarTab::Checkpoints, "↺", "Undo Checkpoints"),
+                        (SidebarTab::Marketplace, "🧩", "Extensions Marketplace"),
                     ];
                     for &(tab, icon, tip) in rail_items {
                         let active = self.show_sidebar && self.sidebar_tab == tab;
@@ -1738,6 +1765,7 @@ impl eframe::App for GoDeepApp {
                         SidebarTab::Search => "SEARCH",
                         SidebarTab::Git => "SOURCE CONTROL",
                         SidebarTab::Checkpoints => "UNDO CHECKPOINTS",
+                        SidebarTab::Marketplace => "EXTENSIONS MARKETPLACE",
                         SidebarTab::Settings => "SETTINGS",
                     };
                     ui.horizontal(|ui| {
@@ -2003,6 +2031,307 @@ impl eframe::App for GoDeepApp {
                                 );
                             }
                         });
+
+                        // Symbol Outline for active file (v1.0)
+                        if self.show_outline {
+                            if let Some(active_rel) = self
+                                .active_tab
+                                .and_then(|i| self.tabs.get(i))
+                                .map(|t| t.path.clone())
+                            {
+                                let file_syms: Vec<SymbolChunk> = self
+                                    .index
+                                    .as_ref()
+                                    .and_then(|idx| {
+                                        idx.get_file(Path::new(&active_rel))
+                                            .or_else(|| {
+                                                idx.get_file(&PathBuf::from(
+                                                    active_rel.replace('/', std::path::MAIN_SEPARATOR_STR),
+                                                ))
+                                            })
+                                    })
+                                    .map(|f| f.symbols.clone())
+                                    .unwrap_or_default();
+                                if !file_syms.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(format!("OUTLINE ({})", file_syms.len()))
+                                            .strong()
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("outline_scroll")
+                                        .max_height(130.0)
+                                        .show(ui, |ui| {
+                                            for sym in &file_syms {
+                                                let kind = format!("{:?}", sym.kind)
+                                                    .to_ascii_lowercase();
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("{kind:<6}"))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(pal.accent),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} :{}",
+                                                            sym.symbol_name, sym.start_line
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(pal.text),
+                                                    );
+                                                });
+                                            }
+                                        });
+                                }
+                            }
+                        }
+                    }
+
+                    SidebarTab::Marketplace => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.marketplace_query)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Search MCP, themes, LSPs, skills..."),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for &f in MarketplaceFilter::ALL {
+                                ui.selectable_value(&mut self.marketplace_filter, f, f.label());
+                            }
+                        });
+                        ui.separator();
+
+                        let query = self.marketplace_query.trim().to_ascii_lowercase();
+                        let catalog = builtin_catalog();
+                        let mut theme_to_apply: Option<ThemeId> = None;
+                        let mut mcp_install: Option<(&'static str, &'static str, &'static [&'static str])> = None;
+                        let mut mcp_remove: Option<&'static str> = None;
+                        let mut skill_install: Option<(&'static str, &'static str)> = None;
+                        let mut skill_remove: Option<&'static str> = None;
+                        let mut terminal_install_cmd: Option<String> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("marketplace_scroll")
+                            .show(ui, |ui| {
+                                for entry in &catalog {
+                                    if !self.marketplace_filter.matches(entry.kind) {
+                                        continue;
+                                    }
+                                    if !query.is_empty()
+                                        && !entry.name.to_ascii_lowercase().contains(&query)
+                                        && !entry.description.to_ascii_lowercase().contains(&query)
+                                        && !entry.author.to_ascii_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+
+                                    egui::Frame::group(ui.style())
+                                        .fill(pal.card)
+                                        .inner_margin(8)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(entry.name)
+                                                        .strong()
+                                                        .size(12.0)
+                                                        .color(pal.text),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(entry.kind.badge())
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .color(pal.accent),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(entry.description)
+                                                    .size(11.0)
+                                                    .color(pal.muted),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("by {}", entry.author))
+                                                        .size(10.5)
+                                                        .color(pal.muted),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| match &entry.payload {
+                                                        ExtensionPayload::McpServer {
+                                                            server_key,
+                                                            command,
+                                                            args,
+                                                        } => {
+                                                            if is_mcp_server_installed(
+                                                                &self.root, server_key,
+                                                            ) {
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("Remove")
+                                                                            .color(pal.red),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    mcp_remove = Some(*server_key);
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new("Installed ✓")
+                                                                        .size(10.5)
+                                                                        .color(pal.green),
+                                                                );
+                                                            } else if ui
+                                                                .small_button(
+                                                                    RichText::new("Install")
+                                                                        .color(pal.green)
+                                                                        .strong(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                mcp_install =
+                                                                    Some((*server_key, *command, *args));
+                                                            }
+                                                        }
+                                                        ExtensionPayload::Theme { theme } => {
+                                                            if self.theme == *theme {
+                                                                ui.label(
+                                                                    RichText::new("Active ✓")
+                                                                        .size(10.5)
+                                                                        .color(pal.green),
+                                                                );
+                                                            } else if ui
+                                                                .small_button(
+                                                                    RichText::new("Apply")
+                                                                        .color(pal.accent)
+                                                                        .strong(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                theme_to_apply = Some(*theme);
+                                                            }
+                                                        }
+                                                        ExtensionPayload::LanguageLsp {
+                                                            binary,
+                                                            install_cmd,
+                                                        } => {
+                                                            if is_binary_on_path(binary) {
+                                                                ui.label(
+                                                                    RichText::new("Installed ✓")
+                                                                        .size(10.5)
+                                                                        .color(pal.green),
+                                                                );
+                                                            } else if ui
+                                                                .small_button(
+                                                                    RichText::new("Install")
+                                                                        .color(pal.accent)
+                                                                        .strong(),
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "Runs `{install_cmd}` in integrated terminal"
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                terminal_install_cmd =
+                                                                    Some((*install_cmd).to_string());
+                                                            }
+                                                        }
+                                                        ExtensionPayload::AgentSkill {
+                                                            skill_dir,
+                                                            skill_markdown,
+                                                        } => {
+                                                            if is_skill_installed(
+                                                                &self.root, skill_dir,
+                                                            ) {
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("Remove")
+                                                                            .color(pal.red),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    skill_remove = Some(*skill_dir);
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new("Installed ✓")
+                                                                        .size(10.5)
+                                                                        .color(pal.green),
+                                                                );
+                                                            } else if ui
+                                                                .small_button(
+                                                                    RichText::new("Install")
+                                                                        .color(pal.green)
+                                                                        .strong(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                skill_install =
+                                                                    Some((*skill_dir, *skill_markdown));
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+
+                        if let Some(theme) = theme_to_apply {
+                            self.set_theme(theme, ctx);
+                        }
+                        if let Some((key, cmd, args)) = mcp_install {
+                            match install_mcp_server(&self.root, key, cmd, args) {
+                                Ok(()) => {
+                                    self.status_banner =
+                                        format!("Installed MCP `{key}` into .mcp.json");
+                                    self.connect_mcp_async(ctx.clone());
+                                }
+                                Err(err) => self.status_banner = err,
+                            }
+                        }
+                        if let Some(key) = mcp_remove {
+                            match uninstall_mcp_server(&self.root, key) {
+                                Ok(()) => {
+                                    self.status_banner =
+                                        format!("Removed MCP `{key}` from .mcp.json");
+                                    self.connect_mcp_async(ctx.clone());
+                                }
+                                Err(err) => self.status_banner = err,
+                            }
+                        }
+                        if let Some((dir, md)) = skill_install {
+                            match install_agent_skill(&self.root, dir, md) {
+                                Ok(()) => {
+                                    self.reindex_workspace(ctx);
+                                    self.status_banner = format!("Installed Agent Skill `{dir}`");
+                                }
+                                Err(err) => self.status_banner = err,
+                            }
+                        }
+                        if let Some(dir) = skill_remove {
+                            match uninstall_agent_skill(&self.root, dir) {
+                                Ok(()) => {
+                                    self.reindex_workspace(ctx);
+                                    self.status_banner = format!("Removed Agent Skill `{dir}`");
+                                }
+                                Err(err) => self.status_banner = err,
+                            }
+                        }
+                        if let Some(cmd) = terminal_install_cmd {
+                            self.show_terminal = true;
+                            self.status_banner = format!("Installing LSP via `{cmd}`...");
+                            self.execute_shell_command_async(cmd, ctx.clone());
+                        }
                     }
 
                     SidebarTab::Git => {
@@ -3082,6 +3411,27 @@ impl eframe::App for GoDeepApp {
                         }
                         if ui
                             .add_enabled(
+                                has_tab,
+                                egui::Button::new(if self.split_tab.is_some() {
+                                    "◫ Unsplit"
+                                } else {
+                                    "◫ Split"
+                                }),
+                            )
+                            .on_hover_text("Toggle side-by-side Split Editor pane")
+                            .clicked()
+                        {
+                            if self.split_tab.is_some() {
+                                self.split_tab = None;
+                            } else if let Some(active) = self.active_tab {
+                                let other = (0..self.tabs.len())
+                                    .find(|&i| i != active)
+                                    .unwrap_or(active);
+                                self.split_tab = Some(other);
+                            }
+                        }
+                        if ui
+                            .add_enabled(
                                 has_tab && !self.terminal_running,
                                 egui::Button::new(RichText::new("▶ Run (F5)").color(GREEN).strong()),
                             )
@@ -3102,6 +3452,11 @@ impl eframe::App for GoDeepApp {
                         None
                     } else {
                         Some(i.min(self.tabs.len() - 1))
+                    };
+                    self.split_tab = match self.split_tab {
+                        Some(s) if self.tabs.is_empty() || s == i => None,
+                        Some(s) if s > i => Some(s - 1),
+                        other => other,
                     };
                     self.persist_config();
                 }
@@ -3281,52 +3636,108 @@ impl eframe::App for GoDeepApp {
                 }
 
                 if let Some(idx) = self.active_tab {
-                    if let Some(tab) = self.tabs.get_mut(idx) {
-                        let ext = Path::new(&tab.path)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let mut layouter =
-                            move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
-                                let mut job = crate::syntax::highlight_to_layout_job(text, &ext);
-                                job.wrap.max_width = f32::INFINITY;
-                                ui.fonts(|f| f.layout_job(job))
-                            };
+                    let split_idx = self.split_tab.filter(|&s| s < self.tabs.len());
+                    if let Some(s_idx) = split_idx {
+                        let tab_names: Vec<String> = self
+                            .tabs
+                            .iter()
+                            .map(|t| {
+                                Path::new(&t.path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&t.path)
+                                    .to_string()
+                            })
+                            .collect();
+                        let mut new_split_idx = s_idx;
+                        let mut close_split = false;
+                        let mut save_split_idx: Option<usize> = None;
 
-                        let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
-                        let line_count = tab.content.lines().count().max(1)
-                            + usize::from(tab.content.ends_with('\n'));
-                        let gutter_text = format_line_numbers(line_count);
-                        let gutter_width =
-                            ((line_count.to_string().len().max(2) as f32) * 8.0) + 12.0;
-
-                        egui::ScrollArea::both()
-                            .id_salt("code_editor_scroll")
-                            .show(ui, |ui| {
-                                ui.horizontal_top(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.add_space(2.0);
-                                        ui.add_sized(
-                                            [gutter_width, 0.0],
-                                            egui::Label::new(
-                                                RichText::new(&gutter_text)
-                                                    .monospace()
-                                                    .size(13.0)
-                                                    .color(MUTED),
-                                            )
-                                            .selectable(false),
-                                        );
+                        ui.columns(2, |cols| {
+                            if let Some(tab) = self.tabs.get_mut(idx) {
+                                render_code_editor_pane(
+                                    &mut cols[0],
+                                    tab,
+                                    "code_editor_scroll_left",
+                                    pal,
+                                );
+                            }
+                            cols[1].horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("SPLIT")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(pal.accent),
+                                );
+                                let cur_name = tab_names
+                                    .get(new_split_idx)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_id_salt("split_tab_select")
+                                    .selected_text(cur_name)
+                                    .width(170.0)
+                                    .show_ui(ui, |ui| {
+                                        for (ti, name) in tab_names.iter().enumerate() {
+                                            ui.selectable_value(&mut new_split_idx, ti, name);
+                                        }
                                     });
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut tab.content)
-                                            .code_editor()
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(min_rows)
-                                            .layouter(&mut layouter),
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            close_split = true;
+                                        }
+                                        if ui.small_button("Save").clicked() {
+                                            save_split_idx = Some(new_split_idx);
+                                        }
+                                    },
+                                );
                             });
+                            cols[1].separator();
+                            if s_idx == idx {
+                                cols[1].label(
+                                    RichText::new(
+                                        "Pick a second open tab from the dropdown above to edit side-by-side.",
+                                    )
+                                    .size(12.0)
+                                    .color(pal.muted),
+                                );
+                            } else if let Some(tab) = self.tabs.get_mut(s_idx) {
+                                render_code_editor_pane(
+                                    &mut cols[1],
+                                    tab,
+                                    "code_editor_scroll_right",
+                                    pal,
+                                );
+                            }
+                        });
+
+                        if close_split {
+                            self.split_tab = None;
+                        } else if new_split_idx != s_idx {
+                            self.split_tab = Some(new_split_idx);
+                        }
+                        if let Some(si) = save_split_idx {
+                            if let Some(t) = self.tabs.get(si) {
+                                let path = t.path.clone();
+                                let content = t.content.clone();
+                                if self
+                                    .write_file_with_checkpoint(
+                                        &path,
+                                        &content,
+                                        &format!("Saved {path}"),
+                                        ctx,
+                                    )
+                                    .is_ok()
+                                {
+                                    if let Some(t_mut) = self.tabs.get_mut(si) {
+                                        t_mut.saved_content = content;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(tab) = self.tabs.get_mut(idx) {
+                        render_code_editor_pane(ui, tab, "code_editor_scroll", pal);
                     }
                 } else {
                     let mut open_recent: Option<PathBuf> = None;
@@ -3445,6 +3856,9 @@ impl eframe::App for GoDeepApp {
                 ("quick_open", "File: Quick Open (Ctrl+P)"),
                 ("find_in_file", "Edit: Find & Replace in Active File (Ctrl+F)"),
                 ("toggle_sidebar", "View: Toggle Explorer Sidebar (Ctrl+B)"),
+                ("toggle_split", "View: Toggle Split Editor Pane"),
+                ("toggle_outline", "View: Toggle Symbol Outline"),
+                ("open_marketplace", "Extensions: Open GoDeep Marketplace"),
                 ("toggle_agent", "View: Toggle AI Agent Composer"),
                 ("toggle_terminal", "View: Toggle Integrated Terminal (Ctrl+`)"),
                 ("toggle_debug", "Debug: Toggle DAP Debugger Drawer"),
@@ -3453,6 +3867,8 @@ impl eframe::App for GoDeepApp {
                 ("theme_obsidian", "Theme: Switch to Obsidian Dark"),
                 ("theme_tokyo", "Theme: Switch to Tokyo Night"),
                 ("theme_catppuccin", "Theme: Switch to Catppuccin Mocha"),
+                ("theme_nord", "Theme: Switch to Nord Frost"),
+                ("theme_gruvbox", "Theme: Switch to Gruvbox Dark"),
                 ("theme_light", "Theme: Switch to Clean Light"),
                 ("open_mcp", "MCP: Inspect Connected Servers & Tools"),
                 ("open_rules", "Rules: View Active Engineering Rules"),
@@ -3535,6 +3951,21 @@ impl eframe::App for GoDeepApp {
                         }
                     }
                     "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
+                    "toggle_split" => {
+                        if self.split_tab.is_some() {
+                            self.split_tab = None;
+                        } else if let Some(active) = self.active_tab {
+                            let other = (0..self.tabs.len())
+                                .find(|&i| i != active)
+                                .unwrap_or(active);
+                            self.split_tab = Some(other);
+                        }
+                    }
+                    "toggle_outline" => self.show_outline = !self.show_outline,
+                    "open_marketplace" => {
+                        self.show_sidebar = true;
+                        self.sidebar_tab = SidebarTab::Marketplace;
+                    }
                     "toggle_agent" => self.show_agent_panel = !self.show_agent_panel,
                     "toggle_terminal" => self.show_terminal = !self.show_terminal,
                     "toggle_debug" => self.show_debug_drawer = !self.show_debug_drawer,
@@ -3543,6 +3974,8 @@ impl eframe::App for GoDeepApp {
                     "theme_obsidian" => self.set_theme(ThemeId::Obsidian, ctx),
                     "theme_tokyo" => self.set_theme(ThemeId::TokyoNight, ctx),
                     "theme_catppuccin" => self.set_theme(ThemeId::CatppuccinMocha, ctx),
+                    "theme_nord" => self.set_theme(ThemeId::NordFrost, ctx),
+                    "theme_gruvbox" => self.set_theme(ThemeId::GruvboxDark, ctx),
                     "theme_light" => self.set_theme(ThemeId::CleanLight, ctx),
                     "open_mcp" => self.show_mcp_modal = true,
                     "open_rules" => self.show_rules_modal = true,
@@ -4550,6 +4983,77 @@ fn configure_no_window(cmd: &mut Command) {
     {
         let _ = cmd;
     }
+}
+
+fn display_language_for_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "Rust",
+        "py" => "Python",
+        "ts" | "tsx" => "TypeScript",
+        "js" | "jsx" => "JavaScript",
+        "go" => "Go",
+        "c" | "h" => "C",
+        "cpp" | "cc" | "hpp" => "C++",
+        "toml" => "TOML",
+        "json" => "JSON",
+        "yaml" | "yml" => "YAML",
+        "md" => "Markdown",
+        "sh" | "ps1" => "Shell",
+        _ => "Plain Text",
+    }
+}
+
+fn render_code_editor_pane(
+    ui: &mut egui::Ui,
+    tab: &mut EditorTab,
+    scroll_id: &str,
+    pal: ThemePalette,
+) {
+    let ext = Path::new(&tab.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+        let mut job = crate::syntax::highlight_to_layout_job(text, &ext);
+        job.wrap.max_width = f32::INFINITY;
+        ui.fonts(|f| f.layout_job(job))
+    };
+
+    let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
+    let line_count = tab.content.lines().count().max(1) + usize::from(tab.content.ends_with('\n'));
+    let gutter_text = format_line_numbers(line_count);
+    let gutter_width = ((line_count.to_string().len().max(2) as f32) * 8.0) + 12.0;
+
+    egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.add_sized(
+                    [gutter_width, 0.0],
+                    egui::Label::new(
+                        RichText::new(&gutter_text)
+                            .monospace()
+                            .size(13.0)
+                            .color(pal.muted),
+                    )
+                    .selectable(false),
+                );
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut tab.content)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(min_rows)
+                    .layouter(&mut layouter),
+            );
+        });
+    });
 }
 
 #[derive(Default)]
