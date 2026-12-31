@@ -51,11 +51,6 @@ use crate::marketplace::{
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{apply_theme, configure_fonts, semibold_font, ThemeId, ThemePalette};
 
-const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
-const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
-const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const RED: Color32 = Color32::from_rgb(248, 113, 113);
-const MUTED: Color32 = Color32::from_rgb(142, 142, 147);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -284,6 +279,7 @@ pub struct GoDeepApp {
     create_input_focus: bool,
     rename_source: Option<String>,
     rename_input: String,
+    rename_input_focus: bool,
     delete_confirm_path: Option<String>,
     git_is_repo: bool,
     git_branch: String,
@@ -299,12 +295,14 @@ pub struct GoDeepApp {
     quick_open_focus: bool,
     show_command_palette: bool,
     command_palette_query: String,
+    command_palette_selected: usize,
     command_palette_focus: bool,
 
     // Multi-tab editor, Split pane (v1.0), Find/Replace (Cmd/Ctrl+F) & inline edit
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
     split_tab: Option<usize>,
+    split_pane_focused: bool,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     allow_close_without_prompt: bool,
     show_outline: bool,
@@ -314,6 +312,7 @@ pub struct GoDeepApp {
     find_focus: bool,
     show_inline_bar: bool,
     inline_prompt: String,
+    inline_focus: bool,
 
     // Native Extensions Marketplace (v0.9) & Opt-in Public APIs Hub plugin
     marketplace_query: String,
@@ -328,6 +327,7 @@ pub struct GoDeepApp {
 
     // Search drawer
     search_query: String,
+    workspace_search_focus: bool,
     show_search_drawer: bool,
     search_hits: Vec<SearchHit>,
     search_symbols: Vec<SymbolChunk>,
@@ -454,6 +454,7 @@ impl GoDeepApp {
             create_input_focus: false,
             rename_source: None,
             rename_input: String::new(),
+            rename_input_focus: false,
             delete_confirm_path: None,
             git_is_repo: false,
             git_branch: String::new(),
@@ -467,10 +468,12 @@ impl GoDeepApp {
             quick_open_focus: false,
             show_command_palette: false,
             command_palette_query: String::new(),
+            command_palette_selected: 0,
             command_palette_focus: false,
             tabs: Vec::new(),
             active_tab: None,
             split_tab: None,
+            split_pane_focused: false,
             pending_unsaved_action: None,
             allow_close_without_prompt: false,
             show_outline: true,
@@ -480,6 +483,7 @@ impl GoDeepApp {
             find_focus: false,
             show_inline_bar: false,
             inline_prompt: String::new(),
+            inline_focus: false,
             marketplace_query: String::new(),
             marketplace_filter: MarketplaceFilter::All,
             public_apis_catalog,
@@ -490,6 +494,7 @@ impl GoDeepApp {
             public_apis_probing: false,
             public_apis_probe_output: None,
             search_query: String::new(),
+            workspace_search_focus: false,
             show_search_drawer: false,
             search_hits: Vec::new(),
             search_symbols: Vec::new(),
@@ -1691,8 +1696,34 @@ impl GoDeepApp {
         });
     }
 
+    fn focused_tab_index(&self) -> Option<usize> {
+        if self.split_pane_focused {
+            if let Some(s) = self.split_tab.filter(|&s| s < self.tabs.len()) {
+                return Some(s);
+            }
+        }
+        self.active_tab.filter(|&a| a < self.tabs.len())
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.show_command_palette
+            || self.show_quick_open
+            || self.show_settings_modal
+            || self.show_mcp_modal
+            || self.show_merge_modal
+            || self.show_rules_modal
+            || self.pending_unsaved_action.is_some()
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+        let close_tab_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W));
+        let cycle_tab_next = ctx.input(|i| {
+            i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab)
+        });
+        let cycle_tab_prev = ctx.input(|i| {
+            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab)
+        });
         let inline_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I));
         let new_file_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
         let cmd_palette_pressed = ctx.input(|i| {
@@ -1701,28 +1732,53 @@ impl GoDeepApp {
         let quick_open_pressed = ctx.input(|i| {
             i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)
         });
-        let find_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        let workspace_search_pressed = ctx.input(|i| {
+            i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)
+        });
+        let find_pressed = ctx.input(|i| {
+            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)
+        });
         let sidebar_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::B));
         let settings_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma));
         let term_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Backtick));
         let run_pressed = ctx.input(|i| i.key_pressed(egui::Key::F5));
 
         if save_pressed {
-            self.save_active_tab(ctx);
+            if let Some(idx) = self.focused_tab_index() {
+                self.save_tab_by_index(idx, ctx);
+            }
+        }
+        if close_tab_pressed && !self.any_modal_open() {
+            if let Some(idx) = self.focused_tab_index() {
+                self.request_close_tab(idx);
+            }
+        }
+        if (cycle_tab_next || cycle_tab_prev) && !self.tabs.is_empty() && !self.any_modal_open() {
+            self.active_tab = cycle_tab_index(self.active_tab, self.tabs.len(), cycle_tab_prev);
+            self.split_pane_focused = false;
         }
         if inline_pressed && self.active_tab.is_some() {
             self.show_inline_bar = !self.show_inline_bar;
+            if self.show_inline_bar {
+                self.inline_focus = true;
+            }
         }
         if new_file_pressed {
             self.show_sidebar = true;
             self.sidebar_tab = SidebarTab::Files;
             self.create_target = Some(CreateTarget::File);
+            self.create_path_input = self
+                .selected_dir
+                .as_ref()
+                .map(|d| format!("{d}/"))
+                .unwrap_or_default();
             self.create_input_focus = true;
         }
         if cmd_palette_pressed {
             self.show_command_palette = !self.show_command_palette;
             if self.show_command_palette {
                 self.command_palette_query.clear();
+                self.command_palette_selected = 0;
                 self.command_palette_focus = true;
             }
         }
@@ -1733,6 +1789,11 @@ impl GoDeepApp {
                 self.quick_open_selected = 0;
                 self.quick_open_focus = true;
             }
+        }
+        if workspace_search_pressed {
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Search;
+            self.workspace_search_focus = true;
         }
         if find_pressed && self.active_tab.is_some() {
             self.show_find_bar = !self.show_find_bar;
@@ -1749,7 +1810,7 @@ impl GoDeepApp {
         if term_pressed {
             self.show_terminal = !self.show_terminal;
         }
-        if run_pressed && self.active_tab.is_some() {
+        if run_pressed && self.active_tab.is_some() && !self.any_modal_open() {
             self.run_active_file(ctx);
         }
     }
@@ -1791,6 +1852,7 @@ impl eframe::App for GoDeepApp {
                         if logo_resp.clicked() {
                             self.show_command_palette = true;
                             self.command_palette_query.clear();
+                            self.command_palette_selected = 0;
                             self.command_palette_focus = true;
                         }
                     }
@@ -1838,6 +1900,7 @@ impl eframe::App for GoDeepApp {
                     {
                         self.show_command_palette = true;
                         self.command_palette_query.clear();
+                        self.command_palette_selected = 0;
                         self.command_palette_focus = true;
                     }
 
@@ -2175,7 +2238,7 @@ impl eframe::App for GoDeepApp {
                                 let enter = resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if ui.small_button(RichText::new("Create").color(GREEN)).clicked()
+                                if ui.small_button(RichText::new("Create").color(pal.green)).clicked()
                                     || enter
                                 {
                                     let rel = std::mem::take(&mut self.create_path_input);
@@ -2197,26 +2260,33 @@ impl eframe::App for GoDeepApp {
                             ui.label(
                                 RichText::new(format!("Rename {old_path}"))
                                     .size(11.0)
-                                    .color(ACCENT),
+                                    .color(pal.accent),
                             );
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.rename_input)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("New relative path..."),
                             );
+                            if self.rename_input_focus {
+                                resp.request_focus();
+                                self.rename_input_focus = false;
+                            }
                             ui.horizontal(|ui| {
                                 let enter = resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if ui.small_button(RichText::new("Rename").color(GREEN)).clicked()
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if ui.small_button(RichText::new("Rename").color(pal.green)).clicked()
                                     || enter
                                 {
                                     let new_rel = std::mem::take(&mut self.rename_input);
                                     self.rename_source = None;
+                                    self.rename_input_focus = false;
                                     self.rename_workspace_file(&old_path, &new_rel, ctx);
                                 }
-                                if ui.small_button("Cancel").clicked() {
+                                if ui.small_button("Cancel").clicked() || esc {
                                     self.rename_input.clear();
                                     self.rename_source = None;
+                                    self.rename_input_focus = false;
                                 }
                             });
                             ui.add_space(4.0);
@@ -2231,20 +2301,22 @@ impl eframe::App for GoDeepApp {
                                     ui.label(
                                         RichText::new(format!("Delete {del_path}?"))
                                             .size(11.5)
-                                            .color(AMBER)
+                                            .color(pal.amber)
                                             .strong(),
                                     );
                                     ui.horizontal(|ui| {
                                         if ui
                                             .small_button(
-                                                RichText::new("Confirm Delete").color(RED).strong(),
+                                                RichText::new("Confirm Delete").color(pal.red).strong(),
                                             )
                                             .clicked()
                                         {
                                             self.delete_confirm_path = None;
                                             self.delete_workspace_file(&del_path, ctx);
                                         }
-                                        if ui.small_button("Cancel").clicked() {
+                                        if ui.small_button("Cancel").clicked()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                        {
                                             self.delete_confirm_path = None;
                                         }
                                     });
@@ -2358,6 +2430,7 @@ impl eframe::App for GoDeepApp {
                         if let Some(p) = context_rename {
                             self.rename_input = p.clone();
                             self.rename_source = Some(p);
+                            self.rename_input_focus = true;
                             self.delete_confirm_path = None;
                             self.create_target = None;
                         }
@@ -2960,13 +3033,13 @@ impl eframe::App for GoDeepApp {
 
                     SidebarTab::Git => {
                         if !self.git_is_repo {
-                            ui.label(RichText::new("Not a Git repository.").color(MUTED));
+                            ui.label(RichText::new("Not a Git repository.").color(pal.muted));
                         } else {
                             ui.label(
                                 RichText::new(format!("Branch: {}", self.git_branch))
                                     .monospace()
                                     .strong()
-                                    .color(ACCENT),
+                                    .color(pal.accent),
                             );
                             ui.add_space(4.0);
                             let mut open_git_path = None;
@@ -2974,7 +3047,7 @@ impl eframe::App for GoDeepApp {
                                 .id_salt("git_changed_scroll")
                                 .show(ui, |ui| {
                                     if self.git_changed.is_empty() {
-                                        ui.label(RichText::new("Working tree clean.").color(GREEN));
+                                        ui.label(RichText::new("Working tree clean.").color(pal.green));
                                     }
                                     for item in &self.git_changed {
                                         ui.horizontal(|ui| {
@@ -2982,7 +3055,7 @@ impl eframe::App for GoDeepApp {
                                                 RichText::new(&item.status)
                                                     .monospace()
                                                     .strong()
-                                                    .color(AMBER),
+                                                    .color(pal.amber),
                                             );
                                             if ui
                                                 .selectable_label(
@@ -3010,6 +3083,10 @@ impl eframe::App for GoDeepApp {
                                 .desired_width(f32::INFINITY)
                                 .hint_text("Search code & symbols..."),
                         );
+                        if self.workspace_search_focus {
+                            search_resp.request_focus();
+                            self.workspace_search_focus = false;
+                        }
                         if ui.button("Search").clicked()
                             || (search_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -3084,7 +3161,7 @@ impl eframe::App for GoDeepApp {
                                         RichText::new(
                                             "No checkpoints yet. Saving or applying diffs snapshots prior file state automatically.",
                                         )
-                                        .color(MUTED),
+                                        .color(pal.muted),
                                     );
                                 }
                                 for cp in &self.checkpoints {
@@ -3094,10 +3171,10 @@ impl eframe::App for GoDeepApp {
                                         .show(ui, |ui| {
                                             ui.label(RichText::new(&cp.path).monospace().strong());
                                             ui.label(
-                                                RichText::new(&cp.label).size(11.0).color(MUTED),
+                                                RichText::new(&cp.label).size(11.0).color(pal.muted),
                                             );
                                             if ui
-                                                .small_button(RichText::new("Restore").color(GREEN))
+                                                .small_button(RichText::new("Restore").color(pal.green))
                                                 .clicked()
                                             {
                                                 restore_id = Some(cp.id.clone());
@@ -3132,9 +3209,9 @@ impl eframe::App for GoDeepApp {
                 .frame(egui::Frame::default().fill(pal.panel).inner_margin(8))
                 .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("AGENT COMPOSER").strong().size(11.5).color(MUTED));
+                    ui.label(RichText::new("AGENT COMPOSER").strong().size(11.5).color(pal.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(&self.agent_status).monospace().color(ACCENT));
+                        ui.label(RichText::new(&self.agent_status).monospace().color(pal.accent));
                     });
                 });
                 ui.separator();
@@ -3333,7 +3410,7 @@ impl eframe::App for GoDeepApp {
                     let mut remove_pin = None;
                     for p in &self.pinned_files {
                         if ui
-                            .small_button(RichText::new(format!("@{p} ×")).color(ACCENT).monospace())
+                            .small_button(RichText::new(format!("@{p} ×")).color(pal.accent).monospace())
                             .clicked()
                         {
                             remove_pin = Some(p.clone());
@@ -3362,7 +3439,7 @@ impl eframe::App for GoDeepApp {
                                         .fill(pal.card)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new("You").strong().color(ACCENT));
+                                            ui.label(RichText::new("You").strong().color(pal.accent));
                                             ui.label(text);
                                         });
                                 }
@@ -3384,7 +3461,7 @@ impl eframe::App for GoDeepApp {
                                                 RichText::new(text)
                                                     .monospace()
                                                     .size(11.5)
-                                                    .color(MUTED),
+                                                    .color(pal.muted),
                                             );
                                         });
                                 }
@@ -3393,7 +3470,7 @@ impl eframe::App for GoDeepApp {
                                         .fill(pal.card)
                                         .inner_margin(8)
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(err).color(RED).monospace());
+                                            ui.label(RichText::new(err).color(pal.red).monospace());
                                         });
                                 }
                                 ComposerEntry::Diff { edit, decision } => {
@@ -3420,21 +3497,21 @@ impl eframe::App for GoDeepApp {
                                                         DiffDecision::Applied => {
                                                             ui.label(
                                                                 RichText::new("Applied")
-                                                                    .color(GREEN)
+                                                                    .color(pal.green)
                                                                     .strong(),
                                                             );
                                                         }
                                                         DiffDecision::Rejected => {
                                                             ui.label(
                                                                 RichText::new("Rejected")
-                                                                    .color(MUTED),
+                                                                    .color(pal.muted),
                                                             );
                                                         }
                                                         DiffDecision::Pending => {
                                                             if ui
                                                                 .small_button(
                                                                     RichText::new("Reject")
-                                                                        .color(RED),
+                                                                        .color(pal.red),
                                                                 )
                                                                 .clicked()
                                                             {
@@ -3443,7 +3520,7 @@ impl eframe::App for GoDeepApp {
                                                             if ui
                                                                 .small_button(
                                                                     RichText::new("Apply")
-                                                                        .color(GREEN)
+                                                                        .color(pal.green)
                                                                         .strong(),
                                                                 )
                                                                 .clicked()
@@ -3466,15 +3543,15 @@ impl eframe::App for GoDeepApp {
                                                 let color = if line.starts_with('+')
                                                     && !line.starts_with("+++")
                                                 {
-                                                    GREEN
+                                                    pal.green
                                                 } else if line.starts_with('-')
                                                     && !line.starts_with("---")
                                                 {
-                                                    RED
+                                                    pal.red
                                                 } else if line.starts_with("@@") {
-                                                    ACCENT
+                                                    pal.accent
                                                 } else {
-                                                    MUTED
+                                                    pal.muted
                                                 };
                                                 ui.label(
                                                     RichText::new(line)
@@ -3710,7 +3787,7 @@ impl eframe::App for GoDeepApp {
                             RichText::new(format!("PROBLEMS ({})", all_diags.len()))
                                 .strong()
                                 .size(11.0)
-                                .color(MUTED),
+                                .color(pal.muted),
                         );
                         if !self.lsp_servers_ready.is_empty() {
                             ui.label(
@@ -3720,7 +3797,7 @@ impl eframe::App for GoDeepApp {
                                 ))
                                 .monospace()
                                 .size(11.0)
-                                .color(GREEN),
+                                .color(pal.green),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3732,7 +3809,7 @@ impl eframe::App for GoDeepApp {
                                     !all_diags.is_empty() && !self.agent_running,
                                     egui::Button::new(
                                         RichText::new("Auto-Fix with Agent")
-                                            .color(ACCENT)
+                                            .color(pal.accent)
                                             .strong(),
                                     ),
                                 )
@@ -3754,7 +3831,7 @@ impl eframe::App for GoDeepApp {
                                     RichText::new(
                                         "No LSP diagnostics. Open or save a Rust, Python, TypeScript, Go, or C/C++ file with a language server installed (rust-analyzer, pyright-langserver, typescript-language-server, gopls, clangd).",
                                     )
-                                    .color(MUTED),
+                                    .color(pal.muted),
                                 );
                             }
                             for d in &all_diags {
@@ -3765,10 +3842,10 @@ impl eframe::App for GoDeepApp {
                                     .to_string_lossy()
                                     .replace('\\', "/");
                                 let sev_color = match d.severity {
-                                    DiagnosticSeverity::Error => RED,
-                                    DiagnosticSeverity::Warning => AMBER,
-                                    DiagnosticSeverity::Info => ACCENT,
-                                    DiagnosticSeverity::Hint => MUTED,
+                                    DiagnosticSeverity::Error => pal.red,
+                                    DiagnosticSeverity::Warning => pal.amber,
+                                    DiagnosticSeverity::Info => pal.accent,
+                                    DiagnosticSeverity::Hint => pal.muted,
                                 };
                                 let label = format!(
                                     "[{}] {}:{}:{}  {}",
@@ -3814,7 +3891,7 @@ impl eframe::App for GoDeepApp {
                             RichText::new("DAP DEBUGGER")
                                 .strong()
                                 .size(11.0)
-                                .color(MUTED),
+                                .color(pal.muted),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dap_program_input)
@@ -3825,7 +3902,7 @@ impl eframe::App for GoDeepApp {
                         if ui
                             .add_enabled(
                                 !running,
-                                egui::Button::new(RichText::new("Start Debug").color(GREEN)),
+                                egui::Button::new(RichText::new("Start Debug").color(pal.green)),
                             )
                             .clicked()
                         {
@@ -3865,7 +3942,7 @@ impl eframe::App for GoDeepApp {
                         if ui
                             .add_enabled(
                                 running,
-                                egui::Button::new(RichText::new("Stop").color(RED)),
+                                egui::Button::new(RichText::new("Stop").color(pal.red)),
                             )
                             .clicked()
                         {
@@ -3882,7 +3959,7 @@ impl eframe::App for GoDeepApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Breakpoint line:").size(11.0).color(MUTED));
+                        ui.label(RichText::new("Breakpoint line:").size(11.0).color(pal.muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dap_bp_line_input)
                                 .desired_width(48.0),
@@ -3908,18 +3985,18 @@ impl eframe::App for GoDeepApp {
                                 RichText::new(format!("● {rel}:{line}"))
                                     .monospace()
                                     .size(11.0)
-                                    .color(RED),
+                                    .color(pal.red),
                             );
                         }
                     });
                     ui.separator();
                     ui.columns(2, |cols| {
-                        cols[0].label(RichText::new("CALL STACK").size(10.5).color(MUTED));
+                        cols[0].label(RichText::new("CALL STACK").size(10.5).color(pal.muted));
                         egui::ScrollArea::vertical()
                             .id_salt("dap_frames_scroll")
                             .show(&mut cols[0], |ui| {
                                 if self.dap_frames.is_empty() {
-                                    ui.label(RichText::new("No active stack frames.").color(MUTED));
+                                    ui.label(RichText::new("No active stack frames.").color(pal.muted));
                                 }
                                 for frame in &self.dap_frames {
                                     let loc = frame
@@ -3949,7 +4026,7 @@ impl eframe::App for GoDeepApp {
                                 }
                             });
 
-                        cols[1].label(RichText::new("DEBUG CONSOLE").size(10.5).color(MUTED));
+                        cols[1].label(RichText::new("DEBUG CONSOLE").size(10.5).color(pal.muted));
                         egui::ScrollArea::vertical()
                             .id_salt("dap_console_scroll")
                             .stick_to_bottom(true)
@@ -3958,7 +4035,7 @@ impl eframe::App for GoDeepApp {
                                     RichText::new(&self.dap_log)
                                         .monospace()
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(pal.muted),
                                 );
                             });
                     });
@@ -3983,7 +4060,7 @@ impl eframe::App for GoDeepApp {
                             ))
                             .strong()
                             .size(11.0)
-                            .color(MUTED),
+                            .color(pal.muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Close").clicked() {
@@ -4007,7 +4084,7 @@ impl eframe::App for GoDeepApp {
                                 if ui
                                     .selectable_label(
                                         false,
-                                        RichText::new(label).monospace().size(11.5).color(ACCENT),
+                                        RichText::new(label).monospace().size(11.5).color(pal.accent),
                                     )
                                     .clicked()
                                 {
@@ -4111,7 +4188,7 @@ impl eframe::App for GoDeepApp {
                         if ui
                             .add_enabled(
                                 has_tab && !self.terminal_running,
-                                egui::Button::new(RichText::new("▶ Run (F5)").color(GREEN).strong()),
+                                egui::Button::new(RichText::new("▶ Run (F5)").color(pal.green).strong()),
                             )
                             .on_hover_text("Save & run active file in the integrated terminal")
                             .clicked()
@@ -4143,13 +4220,13 @@ impl eframe::App for GoDeepApp {
                                             "⚠ {count} Git merge conflict(s) detected in {}",
                                             tab.path
                                         ))
-                                        .color(AMBER)
+                                        .color(pal.amber)
                                         .strong(),
                                     );
                                     if ui
                                         .button(
                                             RichText::new("Open 3-Way Merge Resolver")
-                                                .color(ACCENT)
+                                                .color(pal.accent)
                                                 .strong(),
                                         )
                                         .clicked()
@@ -4169,27 +4246,37 @@ impl eframe::App for GoDeepApp {
                         .inner_margin(6)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Inline Edit:").color(ACCENT).strong());
+                                ui.label(RichText::new("Inline Edit:").color(pal.accent).strong());
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.inline_prompt)
                                         .desired_width(ui.available_width() - 150.0)
                                         .hint_text("Describe change for the active file..."),
                                 );
+                                if self.inline_focus {
+                                    resp.request_focus();
+                                    self.inline_focus = false;
+                                }
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
                                 if ui.button("Propose Diff").clicked()
                                     || (resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                 {
                                     let text = std::mem::take(&mut self.inline_prompt);
                                     self.show_inline_bar = false;
-                                    self.start_agent_turn(
-                                        format!(
-                                            "Inline edit request for active file: {text}. Use propose_edit to output the updated file."
-                                        ),
-                                        ctx.clone(),
-                                    );
+                                    self.inline_focus = false;
+                                    if !text.trim().is_empty() {
+                                        self.show_agent_panel = true;
+                                        self.start_agent_turn(
+                                            format!(
+                                                "Inline edit request for active file: {text}. Use propose_edit to output the updated file."
+                                            ),
+                                            ctx.clone(),
+                                        );
+                                    }
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui.button("Cancel").clicked() || esc {
                                     self.show_inline_bar = false;
+                                    self.inline_focus = false;
                                 }
                             });
                         });
@@ -4320,9 +4407,11 @@ impl eframe::App for GoDeepApp {
                         let mut close_split = false;
                         let mut save_split_idx: Option<usize> = None;
 
+                        let mut left_focused = false;
+                        let mut right_focused = false;
                         ui.columns(2, |cols| {
                             if let Some(tab) = self.tabs.get_mut(idx) {
-                                render_code_editor_pane(
+                                left_focused = render_code_editor_pane(
                                     &mut cols[0],
                                     tab,
                                     "code_editor_scroll_left",
@@ -4370,7 +4459,7 @@ impl eframe::App for GoDeepApp {
                                     .color(pal.muted),
                                 );
                             } else if let Some(tab) = self.tabs.get_mut(s_idx) {
-                                render_code_editor_pane(
+                                right_focused = render_code_editor_pane(
                                     &mut cols[1],
                                     tab,
                                     "code_editor_scroll_right",
@@ -4378,9 +4467,15 @@ impl eframe::App for GoDeepApp {
                                 );
                             }
                         });
+                        if right_focused {
+                            self.split_pane_focused = true;
+                        } else if left_focused {
+                            self.split_pane_focused = false;
+                        }
 
                         if close_split {
                             self.split_tab = None;
+                            self.split_pane_focused = false;
                         } else if new_split_idx != s_idx {
                             self.split_tab = Some(new_split_idx);
                         }
@@ -4388,7 +4483,8 @@ impl eframe::App for GoDeepApp {
                             self.save_tab_by_index(si, ctx);
                         }
                     } else if let Some(tab) = self.tabs.get_mut(idx) {
-                        render_code_editor_pane(ui, tab, "code_editor_scroll", pal);
+                        self.split_pane_focused = false;
+                        let _ = render_code_editor_pane(ui, tab, "code_editor_scroll", pal);
                     }
                 } else {
                     let mut open_recent: Option<PathBuf> = None;
@@ -4454,6 +4550,7 @@ impl eframe::App for GoDeepApp {
                                     {
                                         self.show_command_palette = true;
                                         self.command_palette_query.clear();
+                                        self.command_palette_selected = 0;
                                         self.command_palette_focus = true;
                                     }
                                 });
@@ -4538,8 +4635,10 @@ impl eframe::App for GoDeepApp {
             let commands: &[(&'static str, &'static str)] = &[
                 ("open_folder", "Workspace: Open Folder..."),
                 ("new_file", "File: New File (Ctrl+N)"),
+                ("close_tab", "File: Close Active Tab (Ctrl+W)"),
                 ("quick_open", "File: Quick Open (Ctrl+P)"),
                 ("find_in_file", "Edit: Find & Replace in Active File (Ctrl+F)"),
+                ("workspace_search", "Search: Find in Workspace (Ctrl+Shift+F)"),
                 ("toggle_sidebar", "View: Toggle Explorer Sidebar (Ctrl+B)"),
                 ("toggle_split", "View: Toggle Split Editor Pane"),
                 ("toggle_outline", "View: Toggle Symbol Outline"),
@@ -4562,6 +4661,9 @@ impl eframe::App for GoDeepApp {
                 .copied()
                 .filter(|(_, label)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
                 .collect();
+            if self.command_palette_selected >= filtered.len() {
+                self.command_palette_selected = filtered.len().saturating_sub(1);
+            }
 
             let mut modal_open = true;
             egui::Window::new("Command Palette")
@@ -4580,11 +4682,24 @@ impl eframe::App for GoDeepApp {
                         resp.request_focus();
                         self.command_palette_focus = false;
                     }
+                    if resp.changed() {
+                        self.command_palette_selected = 0;
+                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close_cp = true;
                     }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
+                        self.command_palette_selected =
+                            (self.command_palette_selected + 1) % filtered.len();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
+                        self.command_palette_selected = self
+                            .command_palette_selected
+                            .checked_sub(1)
+                            .unwrap_or(filtered.len() - 1);
+                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Some((id, _)) = filtered.first() {
+                        if let Some((id, _)) = filtered.get(self.command_palette_selected) {
                             run_action = Some(*id);
                             close_cp = true;
                         }
@@ -4594,11 +4709,16 @@ impl eframe::App for GoDeepApp {
                         .id_salt("command_palette_scroll")
                         .max_height(320.0)
                         .show(ui, |ui| {
-                            for (id, label) in &filtered {
-                                if ui
-                                    .selectable_label(false, RichText::new(*label).size(12.5))
-                                    .clicked()
-                                {
+                            for (idx, (id, label)) in filtered.iter().enumerate() {
+                                let selected = idx == self.command_palette_selected;
+                                let item_resp = ui.selectable_label(
+                                    selected,
+                                    RichText::new(*label).size(12.5),
+                                );
+                                if selected {
+                                    item_resp.scroll_to_me(None);
+                                }
+                                if item_resp.clicked() {
                                     run_action = Some(*id);
                                     close_cp = true;
                                 }
@@ -4615,7 +4735,17 @@ impl eframe::App for GoDeepApp {
                         self.show_sidebar = true;
                         self.sidebar_tab = SidebarTab::Files;
                         self.create_target = Some(CreateTarget::File);
+                        self.create_path_input = self
+                            .selected_dir
+                            .as_ref()
+                            .map(|d| format!("{d}/"))
+                            .unwrap_or_default();
                         self.create_input_focus = true;
+                    }
+                    "close_tab" => {
+                        if let Some(idx) = self.focused_tab_index() {
+                            self.request_close_tab(idx);
+                        }
                     }
                     "quick_open" => {
                         self.show_quick_open = true;
@@ -4628,6 +4758,11 @@ impl eframe::App for GoDeepApp {
                             self.show_find_bar = true;
                             self.find_focus = true;
                         }
+                    }
+                    "workspace_search" => {
+                        self.show_sidebar = true;
+                        self.sidebar_tab = SidebarTab::Search;
+                        self.workspace_search_focus = true;
                     }
                     "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
                     "toggle_split" => {
@@ -4745,7 +4880,7 @@ impl eframe::App for GoDeepApp {
                         .max_height(320.0)
                         .show(ui, |ui| {
                             if scored_matches.is_empty() {
-                                ui.label(RichText::new("No matching files.").color(MUTED));
+                                ui.label(RichText::new("No matching files.").color(pal.muted));
                             }
                             for (idx, (_, path)) in scored_matches.iter().enumerate() {
                                 let is_selected = idx == self.quick_open_selected;
@@ -4787,7 +4922,7 @@ impl eframe::App for GoDeepApp {
                                 self.mcp_status.servers.len(),
                                 self.mcp_status.tools.len()
                             ))
-                            .color(MUTED),
+                            .color(pal.muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Reload .mcp.json").clicked() {
@@ -4811,18 +4946,18 @@ impl eframe::App for GoDeepApp {
                                     RichText::new(
                                         "No MCP servers configured. Add a `.mcp.json` file in your workspace root (or `~/.godeep/mcp.json`) using standard `mcpServers` entries.",
                                     )
-                                    .color(MUTED),
+                                    .color(pal.muted),
                                 );
                             } else {
-                                ui.label(RichText::new("SERVERS").strong().size(11.0).color(MUTED));
+                                ui.label(RichText::new("SERVERS").strong().size(11.0).color(pal.muted));
                                 for srv in &self.mcp_status.servers {
                                     let (state_text, color) = match &srv.state {
                                         McpServerState::Connected { tool_count } => {
-                                            (format!("connected ({tool_count} tools)"), GREEN)
+                                            (format!("connected ({tool_count} tools)"), pal.green)
                                         }
-                                        McpServerState::Configured => ("connecting...".into(), AMBER),
-                                        McpServerState::Disabled => ("disabled".into(), MUTED),
-                                        McpServerState::Failed(err) => (format!("failed: {err}"), RED),
+                                        McpServerState::Configured => ("connecting...".into(), pal.amber),
+                                        McpServerState::Disabled => ("disabled".into(), pal.muted),
+                                        McpServerState::Failed(err) => (format!("failed: {err}"), pal.red),
                                     };
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&srv.name).strong().monospace());
@@ -4830,7 +4965,7 @@ impl eframe::App for GoDeepApp {
                                             RichText::new(format!("({})", srv.command))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(MUTED),
+                                                .color(pal.muted),
                                         );
                                         ui.label(RichText::new(state_text).size(11.5).color(color));
                                     });
@@ -4843,26 +4978,29 @@ impl eframe::App for GoDeepApp {
                                     RichText::new("DISCOVERED TOOLS")
                                         .strong()
                                         .size(11.0)
-                                        .color(MUTED),
+                                        .color(pal.muted),
                                 );
                                 for tool in &self.mcp_status.tools {
                                     ui.label(
                                         RichText::new(tool.qualified_name())
                                             .monospace()
                                             .size(12.0)
-                                            .color(ACCENT),
+                                            .color(pal.accent),
                                     );
                                     if !tool.description.is_empty() {
                                         ui.label(
                                             RichText::new(&tool.description)
                                                 .size(11.5)
-                                                .color(MUTED),
+                                                .color(pal.muted),
                                         );
                                     }
                                 }
                             }
                         });
                 });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             self.show_mcp_modal = open;
             if create_starter {
                 let starter = "{\n  \"mcpServers\": {\n    \"example-disabled\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-everything\"],\n      \"disabled\": true\n    }\n  }\n}\n";
@@ -4892,12 +5030,12 @@ impl eframe::App for GoDeepApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("{} remaining conflict(s)", hunks.len()))
-                                    .color(if hunks.is_empty() { GREEN } else { AMBER })
+                                    .color(if hunks.is_empty() { pal.green } else { pal.amber })
                                     .strong(),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .small_button(RichText::new("Save Resolved").color(GREEN))
+                                    .small_button(RichText::new("Save Resolved").color(pal.green))
                                     .clicked()
                                 {
                                     save_after = true;
@@ -4925,7 +5063,7 @@ impl eframe::App for GoDeepApp {
                                         RichText::new(
                                             "All merge conflicts resolved! Click Save Resolved to write to disk.",
                                         )
-                                        .color(GREEN),
+                                        .color(pal.green),
                                     );
                                 }
                                 for hunk in &hunks {
@@ -4942,7 +5080,7 @@ impl eframe::App for GoDeepApp {
                                                         hunk.end_line
                                                     ))
                                                     .strong()
-                                                    .color(AMBER),
+                                                    .color(pal.amber),
                                                 );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -4956,7 +5094,7 @@ impl eframe::App for GoDeepApp {
                                                         if ui
                                                             .small_button(
                                                                 RichText::new("Accept Incoming")
-                                                                    .color(ACCENT),
+                                                                    .color(pal.accent),
                                                             )
                                                             .clicked()
                                                         {
@@ -4968,7 +5106,7 @@ impl eframe::App for GoDeepApp {
                                                         if ui
                                                             .small_button(
                                                                 RichText::new("Accept Current")
-                                                                    .color(GREEN),
+                                                                    .color(pal.green),
                                                             )
                                                             .clicked()
                                                         {
@@ -4987,7 +5125,7 @@ impl eframe::App for GoDeepApp {
                                                         hunk.ours_label
                                                     ))
                                                     .size(10.5)
-                                                    .color(GREEN),
+                                                    .color(pal.green),
                                                 );
                                                 cols[0].label(
                                                     RichText::new(&hunk.ours)
@@ -5000,7 +5138,7 @@ impl eframe::App for GoDeepApp {
                                                         hunk.theirs_label
                                                     ))
                                                     .size(10.5)
-                                                    .color(ACCENT),
+                                                    .color(pal.accent),
                                                 );
                                                 cols[1].label(
                                                     RichText::new(&hunk.theirs)
@@ -5014,6 +5152,9 @@ impl eframe::App for GoDeepApp {
                             });
                     });
             } else {
+                open = false;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 open = false;
             }
             self.show_merge_modal = open;
@@ -5102,7 +5243,7 @@ impl eframe::App for GoDeepApp {
                         }
                     });
                 });
-            if !open {
+            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.show_settings_modal = false;
             }
             if let Some(enable) = toggle_public_apis_setting {
@@ -5122,8 +5263,9 @@ impl eframe::App for GoDeepApp {
 
         // Modal window inspecting inbuilt Karpathy rules + workspace rules
         if self.show_rules_modal {
+            let mut open = self.show_rules_modal;
             egui::Window::new("Active Engineering Rules (Inbuilt Karpathy Discipline)")
-                .open(&mut self.show_rules_modal)
+                .open(&mut open)
                 .default_width(600.0)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
@@ -5139,13 +5281,17 @@ impl eframe::App for GoDeepApp {
                                 ui.label(
                                     RichText::new(format!("{} ({badge})", rule.name))
                                         .strong()
-                                        .color(GREEN),
+                                        .color(pal.green),
                                 );
                                 ui.label(RichText::new(&rule.content).monospace().size(12.0));
                                 ui.separator();
                             }
                         });
                 });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+            self.show_rules_modal = open;
         }
 
         // Unsaved-changes confirmation modal (tab close, workspace switch, or app quit)
@@ -5461,12 +5607,24 @@ fn adjust_tab_indices_after_close(
     (next_active, next_split)
 }
 
+fn cycle_tab_index(current: Option<usize>, len: usize, backwards: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let idx = current.map_or(0, |c| c.min(len - 1));
+    if backwards {
+        Some(idx.checked_sub(1).unwrap_or(len - 1))
+    } else {
+        Some((idx + 1) % len)
+    }
+}
+
 fn render_code_editor_pane(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
     scroll_id: &str,
     pal: ThemePalette,
-) {
+) -> bool {
     let ext = Path::new(&tab.path)
         .extension()
         .and_then(|e| e.to_str())
@@ -5502,6 +5660,7 @@ fn render_code_editor_pane(
         galley
     };
 
+    let mut is_focused = false;
     egui::ScrollArea::both().id_salt(scroll_salt).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -5517,7 +5676,7 @@ fn render_code_editor_pane(
                     .selectable(false),
                 );
             });
-            ui.add(
+            let resp = ui.add(
                 egui::TextEdit::multiline(content)
                     .id(text_widget_id)
                     .code_editor()
@@ -5525,8 +5684,10 @@ fn render_code_editor_pane(
                     .desired_rows(min_rows)
                     .layouter(&mut layouter),
             );
+            is_focused = resp.has_focus() || resp.clicked();
         });
     });
+    is_focused
 }
 
 #[derive(Default)]
@@ -5817,6 +5978,15 @@ mod tests {
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn cycle_tab_index_wraps_forward_and_backward() {
+        assert_eq!(cycle_tab_index(None, 0, false), None);
+        assert_eq!(cycle_tab_index(Some(0), 3, false), Some(1));
+        assert_eq!(cycle_tab_index(Some(2), 3, false), Some(0));
+        assert_eq!(cycle_tab_index(Some(0), 3, true), Some(2));
+        assert_eq!(cycle_tab_index(Some(2), 3, true), Some(1));
     }
 
     #[test]
