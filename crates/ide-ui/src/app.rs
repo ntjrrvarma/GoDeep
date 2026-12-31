@@ -160,7 +160,7 @@ impl EditorTab {
 
 #[derive(Debug, Clone)]
 enum PendingUnsavedAction {
-    CloseTab(usize),
+    CloseTab(String),
     SwitchWorkspace(PathBuf),
     QuitApp,
 }
@@ -580,11 +580,13 @@ impl GoDeepApp {
     }
 
     fn request_close_tab(&mut self, idx: usize) {
-        if self.tabs.get(idx).is_some_and(EditorTab::is_dirty) {
-            self.pending_unsaved_action = Some(PendingUnsavedAction::CloseTab(idx));
-        } else {
-            self.close_tab_immediately(idx);
+        if let Some(tab) = self.tabs.get(idx) {
+            if tab.is_dirty() {
+                self.pending_unsaved_action = Some(PendingUnsavedAction::CloseTab(tab.path.clone()));
+                return;
+            }
         }
+        self.close_tab_immediately(idx);
     }
 
     fn close_tab_immediately(&mut self, idx: usize) {
@@ -1715,15 +1717,48 @@ impl GoDeepApp {
             || self.pending_unsaved_action.is_some()
     }
 
+    fn handle_escape_modal(&mut self, ctx: &egui::Context) {
+        if !self.any_modal_open() {
+            return;
+        }
+        if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return;
+        }
+        let mut has_unsaved = self.pending_unsaved_action.is_some();
+        dismiss_topmost_modal(
+            &mut has_unsaved,
+            &mut self.show_command_palette,
+            &mut self.show_quick_open,
+            &mut self.show_rules_modal,
+            &mut self.show_mcp_modal,
+            &mut self.show_merge_modal,
+            &mut self.show_settings_modal,
+        );
+        if !has_unsaved {
+            self.pending_unsaved_action = None;
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.handle_escape_modal(ctx);
+
         let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
-        let close_tab_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W));
-        let cycle_tab_next = ctx.input(|i| {
-            i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab)
-        });
-        let cycle_tab_prev = ctx.input(|i| {
-            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab)
-        });
+        let close_tab_pressed = !self.any_modal_open()
+            && self.focused_tab_index().is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
+        let (cycle_tab_prev, cycle_tab_next) = if !self.tabs.is_empty() && !self.any_modal_open() {
+            let prev = ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::Tab,
+                )
+            });
+            let next = !prev
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab));
+            (prev, next)
+        } else {
+            (false, false)
+        };
         let inline_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I));
         let new_file_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
         let cmd_palette_pressed = ctx.input(|i| {
@@ -4414,7 +4449,7 @@ impl eframe::App for GoDeepApp {
                                 left_focused = render_code_editor_pane(
                                     &mut cols[0],
                                     tab,
-                                    "code_editor_scroll_left",
+                                    "code_editor_scroll",
                                     pal,
                                 );
                             }
@@ -4685,18 +4720,18 @@ impl eframe::App for GoDeepApp {
                     if resp.changed() {
                         self.command_palette_selected = 0;
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        close_cp = true;
-                    }
+                    let mut arrow_moved = false;
                     if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
                         self.command_palette_selected =
                             (self.command_palette_selected + 1) % filtered.len();
+                        arrow_moved = true;
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
                         self.command_palette_selected = self
                             .command_palette_selected
                             .checked_sub(1)
                             .unwrap_or(filtered.len() - 1);
+                        arrow_moved = true;
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Some((id, _)) = filtered.get(self.command_palette_selected) {
@@ -4715,7 +4750,7 @@ impl eframe::App for GoDeepApp {
                                     selected,
                                     RichText::new(*label).size(12.5),
                                 );
-                                if selected {
+                                if selected && arrow_moved {
                                     item_resp.scroll_to_me(None);
                                 }
                                 if item_resp.clicked() {
@@ -4830,9 +4865,6 @@ impl eframe::App for GoDeepApp {
                 self.quick_open_selected = 0;
             }
 
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close_modal = true;
-            }
             if !scored_matches.is_empty() {
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     self.quick_open_selected =
@@ -4998,9 +5030,6 @@ impl eframe::App for GoDeepApp {
                             }
                         });
                 });
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
             self.show_mcp_modal = open;
             if create_starter {
                 let starter = "{\n  \"mcpServers\": {\n    \"example-disabled\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-everything\"],\n      \"disabled\": true\n    }\n  }\n}\n";
@@ -5154,9 +5183,6 @@ impl eframe::App for GoDeepApp {
             } else {
                 open = false;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
             self.show_merge_modal = open;
 
             if let Some((hunk_opt, choice)) = pending_resolve {
@@ -5243,7 +5269,7 @@ impl eframe::App for GoDeepApp {
                         }
                     });
                 });
-            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !open {
                 self.show_settings_modal = false;
             }
             if let Some(enable) = toggle_public_apis_setting {
@@ -5288,9 +5314,6 @@ impl eframe::App for GoDeepApp {
                             }
                         });
                 });
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
             self.show_rules_modal = open;
         }
 
@@ -5301,18 +5324,11 @@ impl eframe::App for GoDeepApp {
 
             let (headline, save_btn_label, dirty_paths): (String, &str, Vec<String>) = match &action
             {
-                PendingUnsavedAction::CloseTab(idx) => {
-                    let path = self
-                        .tabs
-                        .get(*idx)
-                        .map(|t| t.path.clone())
-                        .unwrap_or_else(|| "this file".to_string());
-                    (
-                        format!("Save changes to `{path}` before closing?"),
-                        "Save & Close",
-                        vec![path],
-                    )
-                }
+                PendingUnsavedAction::CloseTab(path) => (
+                    format!("Save changes to `{path}` before closing?"),
+                    "Save & Close",
+                    vec![path.clone()],
+                ),
                 PendingUnsavedAction::SwitchWorkspace(target) => {
                     let paths = self
                         .dirty_tab_indices()
@@ -5368,9 +5384,6 @@ impl eframe::App for GoDeepApp {
                             );
                         }
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        choice = Some("cancel");
-                    }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -5395,9 +5408,11 @@ impl eframe::App for GoDeepApp {
                 self.pending_unsaved_action = None;
             } else if let Some(decision) = choice {
                 let can_proceed = match (decision, &action) {
-                    ("save", PendingUnsavedAction::CloseTab(idx)) => {
-                        self.save_tab_by_index(*idx, ctx)
-                    }
+                    ("save", PendingUnsavedAction::CloseTab(path)) => self
+                        .tabs
+                        .iter()
+                        .position(|t| t.path == *path)
+                        .is_none_or(|idx| self.save_tab_by_index(idx, ctx)),
                     ("save", PendingUnsavedAction::SwitchWorkspace(_))
                     | ("save", PendingUnsavedAction::QuitApp) => self.save_all_dirty_tabs(ctx),
                     ("discard", _) => true,
@@ -5406,7 +5421,11 @@ impl eframe::App for GoDeepApp {
                 if can_proceed {
                     self.pending_unsaved_action = None;
                     match action {
-                        PendingUnsavedAction::CloseTab(idx) => self.close_tab_immediately(idx),
+                        PendingUnsavedAction::CloseTab(path) => {
+                            if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
+                                self.close_tab_immediately(idx);
+                            }
+                        }
                         PendingUnsavedAction::SwitchWorkspace(target) => {
                             self.switch_workspace_now(target, ctx);
                         }
@@ -5605,6 +5624,32 @@ fn adjust_tab_indices_after_close(
         None => None,
     };
     (next_active, next_split)
+}
+
+fn dismiss_topmost_modal(
+    has_unsaved: &mut bool,
+    show_command_palette: &mut bool,
+    show_quick_open: &mut bool,
+    show_rules_modal: &mut bool,
+    show_mcp_modal: &mut bool,
+    show_merge_modal: &mut bool,
+    show_settings_modal: &mut bool,
+) -> bool {
+    for flag in [
+        has_unsaved,
+        show_command_palette,
+        show_quick_open,
+        show_rules_modal,
+        show_mcp_modal,
+        show_merge_modal,
+        show_settings_modal,
+    ] {
+        if *flag {
+            *flag = false;
+            return true;
+        }
+    }
+    false
 }
 
 fn cycle_tab_index(current: Option<usize>, len: usize, backwards: bool) -> Option<usize> {
@@ -5978,6 +6023,101 @@ mod tests {
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn escape_dismisses_only_topmost_stacked_modal() {
+        let mut unsaved = false;
+        let mut cp = false;
+        let mut qo = false;
+        let mut rules = true;
+        let mut mcp = false;
+        let mut merge = false;
+        let mut settings = true;
+
+        // First Escape closes Rules (opened from Settings), keeping Settings open.
+        assert!(dismiss_topmost_modal(
+            &mut unsaved,
+            &mut cp,
+            &mut qo,
+            &mut rules,
+            &mut mcp,
+            &mut merge,
+            &mut settings,
+        ));
+        assert!(!rules);
+        assert!(settings);
+
+        // Second Escape closes Settings.
+        assert!(dismiss_topmost_modal(
+            &mut unsaved,
+            &mut cp,
+            &mut qo,
+            &mut rules,
+            &mut mcp,
+            &mut merge,
+            &mut settings,
+        ));
+        assert!(!settings);
+        assert!(!dismiss_topmost_modal(
+            &mut unsaved,
+            &mut cp,
+            &mut qo,
+            &mut rules,
+            &mut mcp,
+            &mut merge,
+            &mut settings,
+        ));
+    }
+
+    #[test]
+    fn render_code_editor_pane_isolates_text_state_across_tabs_and_split_toggle() {
+        let ctx = egui::Context::default();
+        let pal = ThemeId::Dark.palette(None);
+        let mut tab_a = EditorTab::new("src/a.rs".into(), "fn a() {}\n".into());
+        let mut tab_b = EditorTab::new("src/b.rs".into(), "fn b() {}\n".into());
+
+        // Frame 1: render tab_a in single-pane mode ("code_editor_scroll") and move its cursor.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_code_editor_pane(ui, &mut tab_a, "code_editor_scroll", pal);
+            });
+        });
+        let id_a = editor_text_id("code_editor_scroll", &tab_a.path);
+        let mut state_a = egui::TextEdit::load_state(&ctx, id_a).expect("tab_a state exists");
+        state_a.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(5),
+        )));
+        state_a.store(&ctx, id_a);
+
+        // Frame 2: switch to tab_b on the same pane — must NOT inherit tab_a's cursor state.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_code_editor_pane(ui, &mut tab_b, "code_editor_scroll", pal);
+            });
+        });
+        let id_b = editor_text_id("code_editor_scroll", &tab_b.path);
+        assert_ne!(id_a, id_b);
+        let state_b = egui::TextEdit::load_state(&ctx, id_b).expect("tab_b state exists");
+        assert_ne!(
+            state_b.cursor.char_range().map(|r| r.primary.index),
+            Some(5)
+        );
+
+        // Frame 3: render tab_a in Split View left pane (also "code_editor_scroll") — preserves state!
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    let _ = render_code_editor_pane(&mut cols[0], &mut tab_a, "code_editor_scroll", pal);
+                    let _ = render_code_editor_pane(&mut cols[1], &mut tab_b, "code_editor_scroll_right", pal);
+                });
+            });
+        });
+        let preserved_a = egui::TextEdit::load_state(&ctx, id_a).expect("tab_a state preserved");
+        assert_eq!(
+            preserved_a.cursor.char_range().map(|r| r.primary.index),
+            Some(5)
+        );
     }
 
     #[test]
