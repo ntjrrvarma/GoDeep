@@ -164,6 +164,13 @@ impl EditorTab {
 }
 
 #[derive(Debug, Clone)]
+enum PendingUnsavedAction {
+    CloseTab(usize),
+    SwitchWorkspace(PathBuf),
+    QuitApp,
+}
+
+#[derive(Debug, Clone)]
 struct GitChangedFile {
     status: String,
     path: String,
@@ -298,6 +305,8 @@ pub struct GoDeepApp {
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
     split_tab: Option<usize>,
+    pending_unsaved_action: Option<PendingUnsavedAction>,
+    allow_close_without_prompt: bool,
     show_outline: bool,
     show_find_bar: bool,
     find_query: String,
@@ -462,6 +471,8 @@ impl GoDeepApp {
             tabs: Vec::new(),
             active_tab: None,
             split_tab: None,
+            pending_unsaved_action: None,
+            allow_close_without_prompt: false,
             show_outline: true,
             show_find_bar: false,
             find_query: String::new(),
@@ -551,7 +562,51 @@ impl GoDeepApp {
         self.status_banner = format!("Switched theme to {}", theme.label());
     }
 
+    fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(EditorTab::is_dirty)
+    }
+
+    fn dirty_tab_indices(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.is_dirty().then_some(i))
+            .collect()
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        if self.tabs.get(idx).is_some_and(EditorTab::is_dirty) {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::CloseTab(idx));
+        } else {
+            self.close_tab_immediately(idx);
+        }
+    }
+
+    fn close_tab_immediately(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        let (next_active, next_split) =
+            adjust_tab_indices_after_close(self.active_tab, self.split_tab, idx, self.tabs.len());
+        self.active_tab = next_active;
+        self.split_tab = next_split;
+        self.persist_config();
+    }
+
     fn switch_workspace(&mut self, new_root: PathBuf, ctx: &egui::Context) {
+        if !new_root.is_dir() {
+            self.status_banner = format!("Directory not found: {}", new_root.display());
+            return;
+        }
+        if self.has_dirty_tabs() {
+            self.pending_unsaved_action = Some(PendingUnsavedAction::SwitchWorkspace(new_root));
+            return;
+        }
+        self.switch_workspace_now(new_root, ctx);
+    }
+
+    fn switch_workspace_now(&mut self, new_root: PathBuf, ctx: &egui::Context) {
         if !new_root.is_dir() {
             self.status_banner = format!("Directory not found: {}", new_root.display());
             return;
@@ -643,11 +698,19 @@ impl GoDeepApp {
             self.active_tab = Some(pos);
             return;
         }
-        let Ok(full) = resolve_safe_path(&self.root, rel_path) else {
-            return;
+        let full = match resolve_safe_path(&self.root, rel_path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = format!("Cannot open {rel_path}: {err}");
+                return;
+            }
         };
-        let Ok(content) = fs::read_to_string(&full) else {
-            return;
+        let content = match fs::read_to_string(&full) {
+            Ok(c) => c,
+            Err(err) => {
+                self.status_banner = format!("Cannot open {rel_path}: {err}");
+                return;
+            }
         };
         let normalized = rel_path.replace('\\', "/");
         self.notify_lsp_open(&normalized, &content);
@@ -708,23 +771,40 @@ impl GoDeepApp {
         }
     }
 
-    fn save_active_tab(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.active_tab else {
-            return;
-        };
+    fn save_tab_by_index(&mut self, idx: usize, ctx: &egui::Context) -> bool {
         let Some(tab) = self.tabs.get(idx) else {
-            return;
+            return false;
         };
         let path = tab.path.clone();
         let content = tab.content.clone();
-        if self
-            .write_file_with_checkpoint(&path, &content, &format!("Saved {path}"), ctx)
-            .is_ok()
-        {
-            if let Some(t) = self.tabs.get_mut(idx) {
-                t.saved_content = content;
+        match self.write_file_with_checkpoint(&path, &content, &format!("Saved {path}"), ctx) {
+            Ok(()) => {
+                if let Some(t) = self.tabs.get_mut(idx) {
+                    t.saved_content = content;
+                }
+                true
+            }
+            Err(err) => {
+                self.status_banner = format!("Save failed ({path}): {err}");
+                false
             }
         }
+    }
+
+    fn save_active_tab(&mut self, ctx: &egui::Context) -> bool {
+        let Some(idx) = self.active_tab else {
+            return false;
+        };
+        self.save_tab_by_index(idx, ctx)
+    }
+
+    fn save_all_dirty_tabs(&mut self, ctx: &egui::Context) -> bool {
+        for idx in self.dirty_tab_indices() {
+            if !self.save_tab_by_index(idx, ctx) {
+                return false;
+            }
+        }
+        true
     }
 
     fn write_file_with_checkpoint(
@@ -1119,12 +1199,7 @@ impl GoDeepApp {
             return;
         }
         if let Some(pos) = self.tabs.iter().position(|t| t.path == norm) {
-            self.tabs.remove(pos);
-            self.active_tab = if self.tabs.is_empty() {
-                None
-            } else {
-                Some(pos.min(self.tabs.len() - 1))
-            };
+            self.close_tab_immediately(pos);
         }
         self.pinned_files.remove(&norm);
         self.persist_config();
@@ -1140,8 +1215,8 @@ impl GoDeepApp {
             return;
         };
         let path = tab.path.clone();
-        if tab.is_dirty() {
-            self.save_active_tab(ctx);
+        if tab.is_dirty() && !self.save_active_tab(ctx) {
+            return;
         }
         match platform::run_command_for_file(&path, &self.root) {
             Some(cmd) => {
@@ -1682,6 +1757,13 @@ impl GoDeepApp {
 
 impl eframe::App for GoDeepApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close_without_prompt
+            && self.has_dirty_tabs()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_unsaved_action = Some(PendingUnsavedAction::QuitApp);
+        }
         self.drain_messages(ctx);
         self.handle_shortcuts(ctx);
 
@@ -3409,19 +3491,24 @@ impl eframe::App for GoDeepApp {
                     });
 
                 if let Some((idx, path, content)) = pending_apply {
-                    if self
-                        .write_file_with_checkpoint(
-                            &path,
-                            &content,
-                            &format!("Agent Apply: {path}"),
-                            ctx,
-                        )
-                        .is_ok()
-                    {
-                        if let Some(ComposerEntry::Diff { decision, .. }) =
-                            self.composer_log.get_mut(idx)
-                        {
-                            *decision = DiffDecision::Applied;
+                    match self.write_file_with_checkpoint(
+                        &path,
+                        &content,
+                        &format!("Agent Apply: {path}"),
+                        ctx,
+                    ) {
+                        Ok(()) => {
+                            if let Some(ComposerEntry::Diff { decision, .. }) =
+                                self.composer_log.get_mut(idx)
+                            {
+                                *decision = DiffDecision::Applied;
+                            }
+                        }
+                        Err(err) => {
+                            self.status_banner = format!("Apply failed ({path}): {err}");
+                            self.composer_log.push(ComposerEntry::Error(format!(
+                                "Failed to apply {path}: {err}"
+                            )));
                         }
                     }
                 }
@@ -4038,18 +4125,7 @@ impl eframe::App for GoDeepApp {
                     self.active_tab = Some(i);
                 }
                 if let Some(i) = close_idx {
-                    self.tabs.remove(i);
-                    self.active_tab = if self.tabs.is_empty() {
-                        None
-                    } else {
-                        Some(i.min(self.tabs.len() - 1))
-                    };
-                    self.split_tab = match self.split_tab {
-                        Some(s) if self.tabs.is_empty() || s == i => None,
-                        Some(s) if s > i => Some(s - 1),
-                        other => other,
-                    };
-                    self.persist_config();
+                    self.request_close_tab(i);
                 }
 
                 // 3-Way Git Conflict Banner (v0.4)
@@ -4309,23 +4385,7 @@ impl eframe::App for GoDeepApp {
                             self.split_tab = Some(new_split_idx);
                         }
                         if let Some(si) = save_split_idx {
-                            if let Some(t) = self.tabs.get(si) {
-                                let path = t.path.clone();
-                                let content = t.content.clone();
-                                if self
-                                    .write_file_with_checkpoint(
-                                        &path,
-                                        &content,
-                                        &format!("Saved {path}"),
-                                        ctx,
-                                    )
-                                    .is_ok()
-                                {
-                                    if let Some(t_mut) = self.tabs.get_mut(si) {
-                                        t_mut.saved_content = content;
-                                    }
-                                }
-                            }
+                            self.save_tab_by_index(si, ctx);
                         }
                     } else if let Some(tab) = self.tabs.get_mut(idx) {
                         render_code_editor_pane(ui, tab, "code_editor_scroll", pal);
@@ -5087,6 +5147,131 @@ impl eframe::App for GoDeepApp {
                         });
                 });
         }
+
+        // Unsaved-changes confirmation modal (tab close, workspace switch, or app quit)
+        if let Some(action) = self.pending_unsaved_action.clone() {
+            let mut open = true;
+            let mut choice: Option<&'static str> = None;
+
+            let (headline, save_btn_label, dirty_paths): (String, &str, Vec<String>) = match &action
+            {
+                PendingUnsavedAction::CloseTab(idx) => {
+                    let path = self
+                        .tabs
+                        .get(*idx)
+                        .map(|t| t.path.clone())
+                        .unwrap_or_else(|| "this file".to_string());
+                    (
+                        format!("Save changes to `{path}` before closing?"),
+                        "Save & Close",
+                        vec![path],
+                    )
+                }
+                PendingUnsavedAction::SwitchWorkspace(target) => {
+                    let paths = self
+                        .dirty_tab_indices()
+                        .into_iter()
+                        .filter_map(|i| self.tabs.get(i).map(|t| t.path.clone()))
+                        .collect();
+                    (
+                        format!(
+                            "You have unsaved changes before opening `{}`.",
+                            target.display()
+                        ),
+                        "Save All & Switch",
+                        paths,
+                    )
+                }
+                PendingUnsavedAction::QuitApp => {
+                    let paths = self
+                        .dirty_tab_indices()
+                        .into_iter()
+                        .filter_map(|i| self.tabs.get(i).map(|t| t.path.clone()))
+                        .collect();
+                    (
+                        "You have unsaved changes before quitting GoDeep.".to_string(),
+                        "Save All & Quit",
+                        paths,
+                    )
+                }
+            };
+
+            egui::Window::new("Unsaved Changes")
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&headline).strong().color(pal.text));
+                    if !dirty_paths.is_empty() {
+                        ui.add_space(6.0);
+                        for p in dirty_paths.iter().take(8) {
+                            ui.label(
+                                RichText::new(format!("• {p}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.amber),
+                            );
+                        }
+                        if dirty_paths.len() > 8 {
+                            ui.label(
+                                RichText::new(format!("…and {} more", dirty_paths.len() - 8))
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                        }
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        choice = Some("cancel");
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new(save_btn_label).color(pal.green).strong())
+                            .clicked()
+                        {
+                            choice = Some("save");
+                        }
+                        if ui
+                            .button(RichText::new("Discard").color(pal.red))
+                            .clicked()
+                        {
+                            choice = Some("discard");
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some("cancel");
+                        }
+                    });
+                });
+
+            if !open || choice == Some("cancel") {
+                self.pending_unsaved_action = None;
+            } else if let Some(decision) = choice {
+                let can_proceed = match (decision, &action) {
+                    ("save", PendingUnsavedAction::CloseTab(idx)) => {
+                        self.save_tab_by_index(*idx, ctx)
+                    }
+                    ("save", PendingUnsavedAction::SwitchWorkspace(_))
+                    | ("save", PendingUnsavedAction::QuitApp) => self.save_all_dirty_tabs(ctx),
+                    ("discard", _) => true,
+                    _ => false,
+                };
+                if can_proceed {
+                    self.pending_unsaved_action = None;
+                    match action {
+                        PendingUnsavedAction::CloseTab(idx) => self.close_tab_immediately(idx),
+                        PendingUnsavedAction::SwitchWorkspace(target) => {
+                            self.switch_workspace_now(target, ctx);
+                        }
+                        PendingUnsavedAction::QuitApp => {
+                            self.allow_close_without_prompt = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5244,6 +5429,38 @@ fn build_cached_explorer_data(index: Option<&WorkspaceIndex>) -> (Vec<String>, F
     (files, tree)
 }
 
+fn editor_scroll_id(pane_id: &str, path: &str) -> egui::Id {
+    egui::Id::new((pane_id, "scroll", path))
+}
+
+fn editor_text_id(pane_id: &str, path: &str) -> egui::Id {
+    egui::Id::new((pane_id, "text", path))
+}
+
+fn adjust_tab_indices_after_close(
+    active: Option<usize>,
+    split: Option<usize>,
+    closed: usize,
+    remaining_len: usize,
+) -> (Option<usize>, Option<usize>) {
+    if remaining_len == 0 {
+        return (None, None);
+    }
+    let next_active = match active {
+        Some(a) if a == closed => Some(closed.min(remaining_len - 1)),
+        Some(a) if a > closed => Some(a - 1),
+        Some(a) => Some(a.min(remaining_len - 1)),
+        None => None,
+    };
+    let next_split = match split {
+        Some(s) if s == closed => None,
+        Some(s) if s > closed => Some(s - 1),
+        Some(s) => Some(s.min(remaining_len - 1)),
+        None => None,
+    };
+    (next_active, next_split)
+}
+
 fn render_code_editor_pane(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
@@ -5257,6 +5474,8 @@ fn render_code_editor_pane(
         .to_string();
     let is_dark = pal.is_dark;
     let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
+    let scroll_salt = editor_scroll_id(scroll_id, &tab.path);
+    let text_widget_id = editor_text_id(scroll_id, &tab.path);
 
     let content_hash = hash_str(&tab.content);
     let (line_count, gutter_text) = tab.gutter_cache.ensure(&tab.content, content_hash);
@@ -5283,7 +5502,7 @@ fn render_code_editor_pane(
         galley
     };
 
-    egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
+    egui::ScrollArea::both().id_salt(scroll_salt).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.add_space(2.0);
@@ -5300,6 +5519,7 @@ fn render_code_editor_pane(
             });
             ui.add(
                 egui::TextEdit::multiline(content)
+                    .id(text_widget_id)
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(min_rows)
@@ -5597,6 +5817,44 @@ mod tests {
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn editor_widget_ids_are_isolated_per_tab_and_split_pane() {
+        let id_a = editor_text_id("code_editor_scroll", "src/a.rs");
+        let id_b = editor_text_id("code_editor_scroll", "src/b.rs");
+        let id_a_right = editor_text_id("code_editor_scroll_right", "src/a.rs");
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, id_a_right);
+
+        let scroll_a = editor_scroll_id("code_editor_scroll", "src/a.rs");
+        let scroll_b = editor_scroll_id("code_editor_scroll", "src/b.rs");
+        assert_ne!(scroll_a, scroll_b);
+        assert_ne!(id_a, scroll_a);
+    }
+
+    #[test]
+    fn closing_tab_adjusts_active_and_split_indices_safely() {
+        // Closing a tab before both active (2) and split (3) shifts both down by 1.
+        assert_eq!(
+            adjust_tab_indices_after_close(Some(2), Some(3), 1, 3),
+            (Some(1), Some(2))
+        );
+        // Closing the active tab clamps to remaining_len - 1, preserving split adjusted.
+        assert_eq!(
+            adjust_tab_indices_after_close(Some(2), Some(0), 2, 2),
+            (Some(1), Some(0))
+        );
+        // Closing the split tab clears split_tab cleanly.
+        assert_eq!(
+            adjust_tab_indices_after_close(Some(0), Some(1), 1, 2),
+            (Some(0), None)
+        );
+        // Closing the last remaining tab clears both.
+        assert_eq!(
+            adjust_tab_indices_after_close(Some(0), Some(0), 0, 0),
+            (None, None)
+        );
     }
 
     #[test]
