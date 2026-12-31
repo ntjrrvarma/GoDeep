@@ -1,6 +1,6 @@
 # GoDeep
 
-A pure-Rust, GPU-accelerated native desktop AI IDE and organization-ready workspace licensed under **Apache-2.0**.
+A pure-Rust, GPU-accelerated native desktop AI IDE licensed under **Apache-2.0**.
 
 👉 **[Download Latest Release (`v0.1.0`) — macOS `.dmg`, Windows `.exe`, Linux `.tar.gz` & Portable Binaries](https://github.com/ntjrrvarma/GoDeep/releases/latest)**
 
@@ -33,8 +33,6 @@ All business logic lives inside headless crates so `crates/ide-ui` remains thin,
 | --- | --- |
 | `crates/lsp-client` | LSP diagnostics & agent auto-fix loops |
 | `crates/mcp-host` | `.mcp.json` tool hosting & WASM plugin sandbox |
-| `crates/org-pack` | Work email OIDC login, `org-pack.toml` policy bundles, offline `ed25519-dalek` seat checks |
-| `crates/comms-suite` | `matrix-sdk` channels, `livekit` voice/screen-share huddles, email triage |
 
 ---
 

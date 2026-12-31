@@ -9,8 +9,6 @@ members = [
     "crates/ide-ui",
     "crates/lsp-client",
     "crates/mcp-host",
-    "crates/org-pack",
-    "crates/comms-suite",
 ]
 
 [workspace.package]
@@ -19,7 +17,7 @@ edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
 authors = ["GoDeep Contributors"]
-description = "Pure-Rust, GPU-accelerated AI IDE and organization-ready workspace"
+description = "Pure-Rust, GPU-accelerated native desktop AI IDE"
 
 [workspace.dependencies]
 # Internal crates
@@ -30,8 +28,6 @@ godeep-llm-router = { path = "crates/llm-router" }
 godeep-agent-core = { path = "crates/agent-core" }
 godeep-lsp-client = { path = "crates/lsp-client" }
 godeep-mcp-host = { path = "crates/mcp-host" }
-godeep-org-pack = { path = "crates/org-pack" }
-godeep-comms-suite = { path = "crates/comms-suite" }
 
 # Async, HTTP & Native GPU Desktop UI
 async-stream = "0.3"

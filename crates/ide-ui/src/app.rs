@@ -19,10 +19,6 @@ use godeep_agent_core::{
     AgentRunConfig, ApiProbeResult, CheckpointRecord, CheckpointStore, ProposedEdit,
     PublicApisCatalog, WorkspaceContext,
 };
-use godeep_comms_suite::{
-    format_inbox_item_for_agent, triage_priority, ChannelId, DormantCommsRuntime, InboxCategory,
-    InboxPriority, MatrixRestClient, WorkInboxItem, WorkInboxStore,
-};
 use godeep_editor_core::{
     compute_unified_diff, has_conflict_markers, parse_conflict_markers, resolve_all_conflicts,
     resolve_conflict, MergeChoice,
@@ -35,9 +31,6 @@ use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
 use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
-use godeep_org_pack::{
-    build_oidc_login_request, OrgPackError, OrgPackState, STARTER_ORG_PACK_TOML,
-};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
@@ -362,24 +355,6 @@ pub struct GoDeepApp {
     dap_frames: Vec<StackFrameInfo>,
     dap_log: String,
 
-    // Organization Pack & Seat Licensing (v0.5)
-    org_pack: OrgPackState,
-    show_org_modal: bool,
-    oidc_preview_url: Option<String>,
-
-    // Dormant Team Chat & Live Huddles (v0.6)
-    comms: DormantCommsRuntime,
-    show_team_modal: bool,
-    active_channel: String,
-    team_message_input: String,
-    huddle_room_input: String,
-
-    // Actionable Work Inbox (v0.7)
-    work_inbox: WorkInboxStore,
-    show_inbox_modal: bool,
-    inbox_new_subject: String,
-    inbox_new_details: String,
-
     // Agent Composer
     api_key: String,
     last_fetched_key: String,
@@ -437,13 +412,11 @@ impl GoDeepApp {
         let lsp = spawn_lsp_manager(&rt, &tx, cc.egui_ctx.clone(), root.clone());
         let mcp_registry = Arc::new(McpRegistry::from_workspace(&root));
         let mcp_status = mcp_registry.status_snapshot();
-        let org_pack = OrgPackState::load(&root);
         let public_apis_catalog = if config.public_apis_enabled {
             Some(PublicApisCatalog::load_or_starter(&root))
         } else {
             None
         };
-        let work_inbox = WorkInboxStore::load(&root);
 
         let mut app = Self {
             rt,
@@ -536,18 +509,6 @@ impl GoDeepApp {
             dap_frames: Vec::new(),
             dap_log: "DAP ready. Add a breakpoint or click Start Debug on the active file.\n"
                 .to_string(),
-            org_pack,
-            show_org_modal: false,
-            oidc_preview_url: None,
-            comms: DormantCommsRuntime::dormant(),
-            show_team_modal: false,
-            active_channel: "#engineering".to_string(),
-            team_message_input: String::new(),
-            huddle_room_input: "godeep-huddle".to_string(),
-            work_inbox,
-            show_inbox_modal: false,
-            inbox_new_subject: String::new(),
-            inbox_new_details: String::new(),
             api_key: String::new(),
             last_fetched_key: String::new(),
             editing_api_key: false,
@@ -634,8 +595,6 @@ impl GoDeepApp {
         self.lsp_servers_ready.clear();
         self.mcp_registry = Arc::new(McpRegistry::from_workspace(new_root.clone()));
         self.mcp_status = self.mcp_registry.status_snapshot();
-        self.org_pack = OrgPackState::load(&new_root);
-        self.work_inbox = WorkInboxStore::load(&new_root);
         self.public_apis_catalog = if self.config.public_apis_enabled {
             Some(PublicApisCatalog::load_or_starter(&new_root))
         } else {
@@ -643,7 +602,6 @@ impl GoDeepApp {
         };
         self.public_apis_probe_output = None;
         self.public_apis_status.clear();
-        self.oidc_preview_url = None;
         let open_tabs = self.config.open_tabs.clone();
         for p in open_tabs.iter().take(8) {
             self.open_file(p);
@@ -678,14 +636,6 @@ impl GoDeepApp {
         let (files, tree) = build_cached_explorer_data(self.index.as_ref());
         self.cached_indexed_files = files;
         self.cached_file_tree = tree;
-    }
-
-    fn check_effective_provider(&self, provider: &str) -> Result<(), OrgPackError> {
-        check_provider_policy(
-            &self.org_pack,
-            self.config.show_enterprise_features,
-            provider,
-        )
     }
 
     fn open_file(&mut self, rel_path: &str) {
@@ -1208,10 +1158,6 @@ impl GoDeepApp {
 
     fn start_agent_turn(&mut self, prompt: String, ctx: egui::Context) {
         if prompt.trim().is_empty() || self.agent_running {
-            return;
-        }
-        if let Err(err) = self.check_effective_provider(&self.config.provider) {
-            self.composer_log.push(ComposerEntry::Error(err.to_string()));
             return;
         }
         self.persist_config();
@@ -1846,61 +1792,6 @@ impl eframe::App for GoDeepApp {
                             .color(prob_color);
                         if ui.selectable_label(self.show_problems, prob_label).clicked() {
                             self.show_problems = !self.show_problems;
-                        }
-
-                        // Enterprise modules stay hidden by default (Full Core IDE first).
-                        // Users can opt in via Settings -> Enterprise Features or Command Palette.
-                        if self.config.show_enterprise_features {
-                            ui.separator();
-                            let org_color = if self.org_pack.policy.is_some() {
-                                pal.green
-                            } else {
-                                pal.muted
-                            };
-                            if ui
-                                .selectable_label(
-                                    self.show_org_modal,
-                                    RichText::new("Org").color(org_color),
-                                )
-                                .on_hover_text("Organization Pack (org-pack.toml) & Seat License")
-                                .clicked()
-                            {
-                                self.show_org_modal = !self.show_org_modal;
-                            }
-                            let team_color = if self.comms.is_dormant() {
-                                pal.muted
-                            } else {
-                                pal.green
-                            };
-                            if ui
-                                .selectable_label(
-                                    self.show_team_modal,
-                                    RichText::new("Team").color(team_color),
-                                )
-                                .on_hover_text("Dormant-until-invoked Team Chat & LiveKit Huddles")
-                                .clicked()
-                            {
-                                self.show_team_modal = !self.show_team_modal;
-                            }
-                            let inbox_unresolved = self.work_inbox.unresolved_count();
-                            let inbox_color = if self.work_inbox.urgent_unresolved_count() > 0 {
-                                pal.red
-                            } else if inbox_unresolved > 0 {
-                                pal.amber
-                            } else {
-                                pal.muted
-                            };
-                            if ui
-                                .selectable_label(
-                                    self.show_inbox_modal,
-                                    RichText::new(format!("Inbox ({inbox_unresolved})"))
-                                        .color(inbox_color),
-                                )
-                                .on_hover_text("Actionable Work Inbox")
-                                .clicked()
-                            {
-                                self.show_inbox_modal = !self.show_inbox_modal;
-                            }
                         }
                     });
                 });
@@ -3168,16 +3059,6 @@ impl eframe::App for GoDeepApp {
 
                 // Clean Provider & Model controls (auto-detects local Ollama & pasted API keys)
                 let mut should_fetch_models = false;
-                let provider_policy_err = self
-                    .check_effective_provider(&self.config.provider)
-                    .err()
-                    .map(|e| e.to_string());
-                let org_policy_source_tip = self
-                    .org_pack
-                    .policy_source
-                    .as_ref()
-                    .map(|p| format!("Restricted by {}", p.display()))
-                    .unwrap_or_else(|| "Restricted by active organization policy".to_string());
                 let is_cloud_byok = matches!(
                     self.config.provider.as_str(),
                     "openai" | "anthropic" | "gemini"
@@ -3191,28 +3072,16 @@ impl eframe::App for GoDeepApp {
                         .show_ui(ui, |ui| {
                             for p in ["ollama", "gemini", "openai", "anthropic", "openai_compatible"]
                             {
-                                let allowed = self.check_effective_provider(p).is_ok();
-                                let label = if allowed {
-                                    p.to_string()
-                                } else {
-                                    format!("{p} (blocked by org)")
-                                };
-                                ui.add_enabled_ui(allowed, |ui| {
-                                    let resp = ui
-                                        .selectable_value(
-                                            &mut self.config.provider,
-                                            p.to_string(),
-                                            label,
-                                        )
-                                        .on_disabled_hover_text(&org_policy_source_tip);
-                                    if resp.changed() {
-                                        self.available_models.clear();
-                                        self.models_status.clear();
-                                        self.last_fetched_key.clear();
-                                        self.persist_config();
-                                        should_fetch_models = true;
-                                    }
-                                });
+                                if ui
+                                    .selectable_value(&mut self.config.provider, p.to_string(), p)
+                                    .changed()
+                                {
+                                    self.available_models.clear();
+                                    self.models_status.clear();
+                                    self.last_fetched_key.clear();
+                                    self.persist_config();
+                                    should_fetch_models = true;
+                                }
                             }
                         });
 
@@ -3267,13 +3136,7 @@ impl eframe::App for GoDeepApp {
 
                 // Compact status line + contextual quick action (Key / Unload)
                 ui.horizontal(|ui| {
-                    if let Some(err) = &provider_policy_err {
-                        ui.label(
-                            RichText::new(format!("! Org policy: {err}"))
-                                .size(11.0)
-                                .color(pal.red),
-                        );
-                    } else if !self.models_status.is_empty() {
+                    if !self.models_status.is_empty() {
                         let st_color = if self.models_status.starts_with('●') {
                             pal.green
                         } else if self.models_loading {
@@ -3342,9 +3205,7 @@ impl eframe::App for GoDeepApp {
                     let trimmed_key = self.api_key.trim().to_string();
                     if key_resp.changed() && trimmed_key.len() >= 20 {
                         if let Some(detected) = detect_provider_from_api_key(&trimmed_key) {
-                            if detected != self.config.provider
-                                && self.check_effective_provider(detected).is_ok()
-                            {
+                            if detected != self.config.provider {
                                 self.config.provider = detected.to_string();
                                 self.available_models.clear();
                                 self.persist_config();
@@ -3376,7 +3237,7 @@ impl eframe::App for GoDeepApp {
                     }
                 }
 
-                if should_fetch_models && provider_policy_err.is_none() {
+                if should_fetch_models {
                     self.fetch_provider_models_async(ctx.clone());
                 }
 
@@ -4634,10 +4495,6 @@ impl eframe::App for GoDeepApp {
                 ("open_mcp", "MCP: Inspect Connected Servers & Tools"),
                 ("open_rules", "Rules: View Active Engineering Rules"),
                 ("open_settings", "Settings: Open Settings (Ctrl+,)"),
-                ("toggle_enterprise", "Settings: Toggle Enterprise Modules (Org / Team / Inbox)"),
-                ("open_org", "Enterprise: Open Organization Pack & Seat License"),
-                ("open_team", "Enterprise: Open Dormant Team Chat & LiveKit Huddles"),
-                ("open_inbox", "Enterprise: Open Actionable Work Inbox"),
             ];
             let q = self.command_palette_query.trim().to_ascii_lowercase();
             let filtered: Vec<(&'static str, &'static str)> = commands
@@ -4739,14 +4596,6 @@ impl eframe::App for GoDeepApp {
                     "open_mcp" => self.show_mcp_modal = true,
                     "open_rules" => self.show_rules_modal = true,
                     "open_settings" => self.show_settings_modal = true,
-                    "toggle_enterprise" => {
-                        self.config.show_enterprise_features =
-                            !self.config.show_enterprise_features;
-                        self.persist_config();
-                    }
-                    "open_org" => self.show_org_modal = true,
-                    "open_team" => self.show_team_modal = true,
-                    "open_inbox" => self.show_inbox_modal = true,
                     _ => {}
                 }
             }
@@ -5126,483 +4975,6 @@ impl eframe::App for GoDeepApp {
             }
         }
 
-        if self.show_org_modal {
-            let mut open = self.show_org_modal;
-            let mut create_starter = false;
-            let mut reload_org = false;
-            let mut build_oidc = false;
-            egui::Window::new("Organization Pack & Seat Licensing (v0.5)")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(580.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(self.org_pack.summary_label())
-                                .strong()
-                                .color(if self.org_pack.policy.is_some() { GREEN } else { MUTED }),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Reload").clicked() {
-                                reload_org = true;
-                            }
-                            if self.org_pack.policy.is_none()
-                                && ui.small_button("Create starter org-pack.toml").clicked()
-                            {
-                                create_starter = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    if let Some(policy) = &self.org_pack.policy {
-                        ui.label(
-                            RichText::new(format!(
-                                "Org ID: {} · Telemetry: {}",
-                                policy.org_id,
-                                if policy.allow_telemetry { "allowed" } else { "disabled" }
-                            ))
-                            .monospace()
-                            .size(11.5),
-                        );
-                        let provs = if policy.allowed_providers.is_empty() {
-                            "all".to_string()
-                        } else {
-                            policy.allowed_providers.join(", ")
-                        };
-                        ui.label(
-                            RichText::new(format!("Allowed LLM providers: {provs}"))
-                                .monospace()
-                                .size(11.5)
-                                .color(ACCENT),
-                        );
-                        if !policy.allowed_email_domains.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Allowed work email domains: {}",
-                                    policy.allowed_email_domains.join(", ")
-                                ))
-                                .size(11.5)
-                                .color(MUTED),
-                            );
-                        }
-                        if policy.oidc_issuer.is_some() {
-                            ui.add_space(6.0);
-                            if ui.small_button("Generate Work Email OIDC Login URL").clicked() {
-                                build_oidc = true;
-                            }
-                        }
-                        if let Some(url) = &self.oidc_preview_url {
-                            ui.label(RichText::new(url).monospace().size(10.5).color(ACCENT));
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Running in Personal mode (no org-pack.toml found). Teams can drop an `org-pack.toml` in the workspace or `~/.godeep/` to enforce LLM provider allowlists, work-email OIDC SSO, and offline seat licenses.",
-                            )
-                            .color(MUTED),
-                        );
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    match &self.org_pack.license {
-                        Some(lic) => {
-                            let valid_lbl = if self.org_pack.is_license_unexpired() {
-                                ("Active", GREEN)
-                            } else {
-                                ("Expired", RED)
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "Seat License [{}]: {} ({}, tier={})",
-                                    valid_lbl.0, lic.subject_email, lic.org_id, lic.tier
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(valid_lbl.1),
-                            );
-                        }
-                        None => {
-                            ui.label(
-                                RichText::new("No `.godeep/seat-license.json` installed.")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        }
-                    }
-                });
-            self.show_org_modal = open;
-            if create_starter {
-                let target = self.root.join("org-pack.toml");
-                if fs::write(&target, STARTER_ORG_PACK_TOML).is_ok() {
-                    self.org_pack = OrgPackState::load(&self.root);
-                    self.open_file("org-pack.toml");
-                    self.reindex_workspace(ctx);
-                }
-            } else if reload_org {
-                self.org_pack = OrgPackState::load(&self.root);
-                self.oidc_preview_url = None;
-            } else if build_oidc {
-                if let Some(policy) = &self.org_pack.policy {
-                    match build_oidc_login_request(
-                        policy,
-                        "http://127.0.0.1:41920/callback",
-                        &self.root.display().to_string(),
-                    ) {
-                        Ok(req) => self.oidc_preview_url = Some(req.authorize_url),
-                        Err(err) => self.status_banner = format!("OIDC config error: {err}"),
-                    }
-                }
-            }
-        }
-
-        if self.show_team_modal {
-            let mut open = self.show_team_modal;
-            egui::Window::new("Team Chat & Live Huddles (v0.6 — Dormant Until Invoked)")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(620.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if self.comms.is_dormant() {
-                            ui.label(
-                                RichText::new("Status: DORMANT (0 background sockets / 0 MB idle)")
-                                    .color(MUTED),
-                            );
-                            if ui
-                                .button(RichText::new("Wake Team Suite").color(GREEN).strong())
-                                .clicked()
-                            {
-                                self.comms.activate(&self.root);
-                                if let Some(first) = self.comms.channels().first() {
-                                    self.active_channel = first.0.clone();
-                                }
-                            }
-                        } else {
-                            ui.label(RichText::new("Status: ACTIVE").color(GREEN).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(RichText::new("Sleep (Dormant)").color(AMBER))
-                                    .clicked()
-                                {
-                                    self.comms.deactivate();
-                                }
-                            });
-                        }
-                    });
-
-                    if !self.comms.is_dormant() {
-                        ui.separator();
-                        // LiveKit Huddle bar
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Huddle:").strong().color(ACCENT));
-                            if let Some(huddle) = self.comms.active_huddle().cloned() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Live in `{}` ({} participant) · {}",
-                                        huddle.room_name,
-                                        huddle.participants.len(),
-                                        huddle.join_url()
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(GREEN),
-                                );
-                                if ui
-                                    .small_button(RichText::new("Leave Huddle").color(RED))
-                                    .clicked()
-                                {
-                                    self.comms.leave_huddle();
-                                }
-                            } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.huddle_room_input)
-                                        .desired_width(180.0)
-                                        .hint_text("Huddle room name..."),
-                                );
-                                if ui
-                                    .small_button(RichText::new("Start LiveKit Huddle").color(GREEN))
-                                    .clicked()
-                                {
-                                    let room = self.huddle_room_input.trim().to_string();
-                                    if !room.is_empty() {
-                                        let _ = self.comms.start_huddle(&room, "me");
-                                    }
-                                }
-                            }
-                        });
-                        ui.separator();
-
-                        // Channel selector
-                        let channels: Vec<String> =
-                            self.comms.channels().iter().map(|c| c.0.clone()).collect();
-                        ui.horizontal_wrapped(|ui| {
-                            for ch in &channels {
-                                ui.selectable_value(&mut self.active_channel, ch.clone(), ch);
-                            }
-                        });
-
-                        let chan_id = ChannelId(self.active_channel.clone());
-                        egui::ScrollArea::vertical()
-                            .id_salt("team_chat_scroll")
-                            .max_height(240.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                let msgs = self.comms.messages_for(&chan_id);
-                                if msgs.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "No messages yet. Configure `.godeep/comms.json` with a Matrix homeserver & token for live sync, or post locally here.",
-                                        )
-                                        .color(MUTED),
-                                    );
-                                }
-                                for m in msgs {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{}:", m.sender))
-                                                .strong()
-                                                .color(ACCENT),
-                                        );
-                                        ui.label(&m.body);
-                                    });
-                                }
-                            });
-
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.team_message_input)
-                                    .desired_width(ui.available_width() - 75.0)
-                                    .hint_text(format!("Message {}...", self.active_channel)),
-                            );
-                            if ui.button("Send").clicked()
-                                || (resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            {
-                                let body = std::mem::take(&mut self.team_message_input);
-                                if !body.trim().is_empty() {
-                                    let _ = self.comms.post_local_message(&chan_id, "me", &body);
-                                    if let Some(cfg) =
-                                        self.comms.config().filter(|c| c.has_matrix()).cloned()
-                                    {
-                                        let room = chan_id.0.clone();
-                                        self.rt.spawn(async move {
-                                            let client = MatrixRestClient::new(
-                                                cfg.matrix_homeserver,
-                                                cfg.matrix_access_token,
-                                            );
-                                            let _ = client.send_text(&room, &body).await;
-                                        });
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
-            self.show_team_modal = open;
-        }
-
-        if self.show_inbox_modal {
-            let mut open = self.show_inbox_modal;
-            let mut agent_prompt_to_run: Option<String> = None;
-            let mut toggle_resolve: Option<(String, bool)> = None;
-            let mut open_rel_path: Option<String> = None;
-            let mut seed_samples = false;
-            let mut add_manual_item = false;
-
-            egui::Window::new("Actionable Work Inbox (v0.7)")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(640.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} unresolved ({} urgent)",
-                                self.work_inbox.unresolved_count(),
-                                self.work_inbox.urgent_unresolved_count()
-                            ))
-                            .strong()
-                            .color(if self.work_inbox.urgent_unresolved_count() > 0 {
-                                RED
-                            } else {
-                                MUTED
-                            }),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.work_inbox.items().is_empty()
-                                && ui.small_button("Load Sample Items").clicked()
-                            {
-                                seed_samples = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    // Quick add actionable item
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inbox_new_subject)
-                                .desired_width(220.0)
-                                .hint_text("Subject (e.g. CI failed on macOS)..."),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inbox_new_details)
-                                .desired_width(250.0)
-                                .hint_text("Details / error snippet..."),
-                        );
-                        if ui.small_button("+ Add").clicked()
-                            && !self.inbox_new_subject.trim().is_empty()
-                        {
-                            add_manual_item = true;
-                        }
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("work_inbox_scroll")
-                        .max_height(360.0)
-                        .show(ui, |ui| {
-                            if self.work_inbox.items().is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "Work Inbox is clear. Drop items into `.godeep/inbox.json`, add one above, or click Load Sample Items.",
-                                    )
-                                    .color(MUTED),
-                                );
-                            }
-                            for item in self.work_inbox.items() {
-                                let p_color = if item.resolved {
-                                    MUTED
-                                } else {
-                                    match item.priority {
-                                        InboxPriority::Urgent => RED,
-                                        InboxPriority::High => AMBER,
-                                        InboxPriority::Normal => ACCENT,
-                                    }
-                                };
-                                egui::Frame::group(ui.style())
-                                    .fill(pal.card)
-                                    .inner_margin(6)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "[{} · {}]",
-                                                    item.priority.as_str(),
-                                                    item.category.as_str()
-                                                ))
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(p_color)
-                                                .strong(),
-                                            );
-                                            ui.label(
-                                                RichText::new(&item.subject)
-                                                    .strong()
-                                                    .color(if item.resolved {
-                                                        MUTED
-                                                    } else {
-                                                        Color32::WHITE
-                                                    }),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let done_lbl = if item.resolved {
-                                                        "Reopen"
-                                                    } else {
-                                                        "Mark Done"
-                                                    };
-                                                    if ui.small_button(done_lbl).clicked() {
-                                                        toggle_resolve =
-                                                            Some((item.id.clone(), !item.resolved));
-                                                    }
-                                                    if !item.resolved
-                                                        && ui
-                                                            .add_enabled(
-                                                                !self.agent_running,
-                                                                egui::Button::new(
-                                                                    RichText::new("Fix in Agent")
-                                                                        .color(ACCENT)
-                                                                        .strong(),
-                                                                )
-                                                                .small(),
-                                                            )
-                                                            .clicked()
-                                                    {
-                                                        agent_prompt_to_run = Some(
-                                                            format_inbox_item_for_agent(item),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        if !item.body_preview.is_empty() {
-                                            ui.label(
-                                                RichText::new(&item.body_preview)
-                                                    .size(11.5)
-                                                    .color(MUTED),
-                                            );
-                                        }
-                                        if let Some(path) = &item.related_path {
-                                            if ui
-                                                .small_button(
-                                                    RichText::new(format!("Open {path}"))
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(ACCENT),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_rel_path = Some(path.clone());
-                                            }
-                                        }
-                                    });
-                                ui.add_space(4.0);
-                            }
-                        });
-                });
-
-            self.show_inbox_modal = open;
-            if seed_samples {
-                self.work_inbox.seed_samples();
-                let _ = self.work_inbox.save(&self.root);
-            }
-            if add_manual_item {
-                let subject = std::mem::take(&mut self.inbox_new_subject);
-                let details = std::mem::take(&mut self.inbox_new_details);
-                let priority = triage_priority(&subject, &details);
-                let related_path = self
-                    .active_tab
-                    .and_then(|i| self.tabs.get(i))
-                    .map(|t| t.path.clone());
-                self.work_inbox.add_item(WorkInboxItem {
-                    id: String::new(),
-                    sender: "workspace@local".into(),
-                    subject,
-                    body_preview: details,
-                    category: InboxCategory::WorkEmail,
-                    priority,
-                    related_path,
-                    resolved: false,
-                });
-                let _ = self.work_inbox.save(&self.root);
-            }
-            if let Some((id, resolved)) = toggle_resolve {
-                self.work_inbox.mark_resolved(&id, resolved);
-                let _ = self.work_inbox.save(&self.root);
-            }
-            if let Some(path) = open_rel_path {
-                self.open_file(&path);
-            }
-            if let Some(prompt) = agent_prompt_to_run {
-                self.show_inbox_modal = false;
-                self.start_agent_turn(prompt, ctx.clone());
-            }
-        }
-
         // Dedicated Settings modal (opened from bottom-left Activity Bar gear or Ctrl+,)
         if self.show_settings_modal {
             let mut open = true;
@@ -5669,38 +5041,6 @@ impl eframe::App for GoDeepApp {
                             self.reindex_workspace(ctx);
                         }
                     });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.label(
-                        RichText::new("ENTERPRISE / TEAM MODULES")
-                            .font(semibold_font(11.0))
-                            .color(pal.muted),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut self.config.show_enterprise_features,
-                            "Show Org Pack, Team Chat & Work Inbox in top bar",
-                        )
-                        .changed()
-                    {
-                        self.persist_config();
-                    }
-                    if self.config.show_enterprise_features {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Org Pack").clicked() {
-                                self.show_org_modal = true;
-                            }
-                            if ui.small_button("Team Chat").clicked() {
-                                self.show_team_modal = true;
-                            }
-                            if ui.small_button("Work Inbox").clicked() {
-                                self.show_inbox_modal = true;
-                            }
-                        });
-                    }
                 });
             if !open {
                 self.show_settings_modal = false;
@@ -5750,11 +5090,10 @@ impl eframe::App for GoDeepApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Terminate any active terminal command, debugger, MCP servers, and dormant comms.
+        // Terminate any active terminal command, debugger, and MCP servers.
         self.stop_terminal_process();
         self.dap_client = None;
         self.mcp_registry.shutdown_all();
-        self.comms.deactivate();
 
         let lsp = Arc::clone(&self.lsp);
         let ollama_to_unload = self.last_ollama_model.take();
@@ -5889,19 +5228,6 @@ fn hash_str(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
-}
-
-/// Evaluate organization provider policy only when Enterprise mode is enabled.
-/// In default open-source mode (`enterprise_enabled == false`), org policies stay dormant.
-fn check_provider_policy(
-    org_pack: &OrgPackState,
-    enterprise_enabled: bool,
-    provider: &str,
-) -> Result<(), OrgPackError> {
-    if !enterprise_enabled {
-        return Ok(());
-    }
-    org_pack.check_provider(provider)
 }
 
 fn build_cached_explorer_data(index: Option<&WorkspaceIndex>) -> (Vec<String>, FileTreeNode) {
@@ -6271,36 +5597,6 @@ mod tests {
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
-    }
-
-    #[test]
-    fn org_policy_is_dormant_when_enterprise_disabled() {
-        let org_pack = OrgPackState {
-            policy: Some(godeep_org_pack::OrgPolicyBundle {
-                org_id: "acme-eng".into(),
-                org_name: "Acme Engineering".into(),
-                allowed_providers: vec!["ollama".into(), "gemini".into()],
-                allow_telemetry: false,
-                require_license: false,
-                oidc_issuer: None,
-                oidc_client_id: None,
-                allowed_email_domains: vec![],
-            }),
-            policy_source: Some(PathBuf::from("org-pack.toml")),
-            license: None,
-        };
-
-        // Open-source default (Enterprise hidden): no provider is silently blocked.
-        assert!(check_provider_policy(&org_pack, false, "openai").is_ok());
-        assert!(check_provider_policy(&org_pack, false, "anthropic").is_ok());
-        assert!(check_provider_policy(&org_pack, false, "openai_compatible").is_ok());
-
-        // Enterprise explicitly enabled: org policy is enforced.
-        assert!(check_provider_policy(&org_pack, true, "ollama").is_ok());
-        assert!(check_provider_policy(&org_pack, true, "gemini").is_ok());
-        assert!(check_provider_policy(&org_pack, true, "openai").is_err());
-        assert!(check_provider_policy(&org_pack, true, "anthropic").is_err());
-        assert!(check_provider_policy(&org_pack, true, "openai_compatible").is_err());
     }
 
     #[test]
