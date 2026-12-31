@@ -4,9 +4,11 @@
 //! execution remain inside the headless workspace crates; this module renders
 //! state at 60 FPS and dispatches async work to a background Tokio runtime.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -33,7 +35,9 @@ use godeep_lsp_client::{
     format_diagnostics_for_agent, Diagnostic, DiagnosticSeverity, LspEvent, LspManager,
 };
 use godeep_mcp_host::{McpRegistry, McpServerState, McpStatusSnapshot};
-use godeep_org_pack::{build_oidc_login_request, OrgPackState, STARTER_ORG_PACK_TOML};
+use godeep_org_pack::{
+    build_oidc_login_request, OrgPackError, OrgPackState, STARTER_ORG_PACK_TOML,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
@@ -69,14 +73,98 @@ enum SidebarTab {
     Marketplace,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
+struct EditorLayoutCache {
+    content_len: usize,
+    content_hash: u64,
+    is_dark: bool,
+    ppp_bits: u32,
+    galley: Option<Arc<egui::Galley>>,
+}
+
+impl EditorLayoutCache {
+    fn get(
+        &self,
+        len: usize,
+        hash: u64,
+        is_dark: bool,
+        ppp_bits: u32,
+    ) -> Option<Arc<egui::Galley>> {
+        if self.content_len == len
+            && self.content_hash == hash
+            && self.is_dark == is_dark
+            && self.ppp_bits == ppp_bits
+        {
+            self.galley.as_ref().map(Arc::clone)
+        } else {
+            None
+        }
+    }
+
+    fn store(
+        &mut self,
+        len: usize,
+        hash: u64,
+        is_dark: bool,
+        ppp_bits: u32,
+        galley: Arc<egui::Galley>,
+    ) {
+        self.content_len = len;
+        self.content_hash = hash;
+        self.is_dark = is_dark;
+        self.ppp_bits = ppp_bits;
+        self.galley = Some(galley);
+    }
+
+    fn invalidate(&mut self) {
+        self.galley = None;
+    }
+}
+
+#[derive(Clone, Default)]
+struct EditorGutterCache {
+    content_len: usize,
+    content_hash: u64,
+    line_count: usize,
+    gutter_text: String,
+}
+
+impl EditorGutterCache {
+    fn ensure(&mut self, text: &str, hash: u64) -> (usize, &str) {
+        if self.content_len != text.len()
+            || self.content_hash != hash
+            || self.gutter_text.is_empty()
+        {
+            let line_count = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
+            self.content_len = text.len();
+            self.content_hash = hash;
+            self.line_count = line_count;
+            self.gutter_text = format_line_numbers(line_count);
+        }
+        (self.line_count, &self.gutter_text)
+    }
+}
+
+#[derive(Clone)]
 struct EditorTab {
     path: String,
     content: String,
     saved_content: String,
+    layout_cache: EditorLayoutCache,
+    gutter_cache: EditorGutterCache,
 }
 
 impl EditorTab {
+    fn new(path: String, content: String) -> Self {
+        Self {
+            path,
+            saved_content: content.clone(),
+            content,
+            layout_cache: EditorLayoutCache::default(),
+            gutter_cache: EditorGutterCache::default(),
+        }
+    }
+
     fn is_dirty(&self) -> bool {
         self.content != self.saved_content
     }
@@ -187,6 +275,8 @@ pub struct GoDeepApp {
     show_agent_panel: bool,
     sidebar_tab: SidebarTab,
     file_filter: String,
+    cached_indexed_files: Vec<String>,
+    cached_file_tree: FileTreeNode,
     expanded_dirs: BTreeSet<String>,
     selected_dir: Option<String>,
     create_target: Option<CreateTarget>,
@@ -335,6 +425,7 @@ impl GoDeepApp {
             )
         });
         let index = WorkspaceIndex::build(&root).ok();
+        let (cached_indexed_files, cached_file_tree) = build_cached_explorer_data(index.as_ref());
         let context = WorkspaceContext::load(&root).unwrap_or_else(|_| WorkspaceContext {
             root: root.clone(),
             rules: vec![godeep_agent_core::RuleDoc::builtin_karpathy()],
@@ -372,6 +463,8 @@ impl GoDeepApp {
             show_agent_panel: true,
             sidebar_tab: SidebarTab::Files,
             file_filter: String::new(),
+            cached_indexed_files,
+            cached_file_tree,
             expanded_dirs: BTreeSet::new(),
             selected_dir: None,
             create_target: None,
@@ -522,6 +615,7 @@ impl GoDeepApp {
         self.expanded_dirs.clear();
         self.selected_dir = None;
         self.index = WorkspaceIndex::build(&new_root).ok();
+        self.refresh_explorer_cache();
         self.context = WorkspaceContext::load(&new_root).unwrap_or_else(|_| WorkspaceContext {
             root: new_root.clone(),
             rules: vec![godeep_agent_core::RuleDoc::builtin_karpathy()],
@@ -569,6 +663,7 @@ impl GoDeepApp {
                     &idx.root_hash().to_hex()[..12]
                 );
                 self.index = Some(idx);
+                self.refresh_explorer_cache();
             }
             Err(err) => self.status_banner = format!("Index error: {err}"),
         }
@@ -577,6 +672,20 @@ impl GoDeepApp {
         }
         self.checkpoints = CheckpointStore::new(&self.root).list();
         self.refresh_git_async(ctx.clone());
+    }
+
+    fn refresh_explorer_cache(&mut self) {
+        let (files, tree) = build_cached_explorer_data(self.index.as_ref());
+        self.cached_indexed_files = files;
+        self.cached_file_tree = tree;
+    }
+
+    fn check_effective_provider(&self, provider: &str) -> Result<(), OrgPackError> {
+        check_provider_policy(
+            &self.org_pack,
+            self.config.show_enterprise_features,
+            provider,
+        )
     }
 
     fn open_file(&mut self, rel_path: &str) {
@@ -592,11 +701,7 @@ impl GoDeepApp {
         };
         let normalized = rel_path.replace('\\', "/");
         self.notify_lsp_open(&normalized, &content);
-        self.tabs.push(EditorTab {
-            path: normalized,
-            saved_content: content.clone(),
-            content,
-        });
+        self.tabs.push(EditorTab::new(normalized, content));
         self.active_tab = Some(self.tabs.len() - 1);
         self.persist_config();
     }
@@ -695,6 +800,7 @@ impl GoDeepApp {
         if let Some(index) = &mut self.index {
             let _ = index.refresh();
         }
+        self.refresh_explorer_cache();
         self.checkpoints = CheckpointStore::new(&self.root).list();
         self.refresh_git_async(ctx.clone());
         self.reload_tab_if_open(rel_path);
@@ -1029,6 +1135,7 @@ impl GoDeepApp {
         for tab in &mut self.tabs {
             if tab.path == old_norm {
                 tab.path = new_norm.clone();
+                tab.layout_cache.invalidate();
             }
         }
         if self.pinned_files.remove(&old_norm) {
@@ -1103,7 +1210,7 @@ impl GoDeepApp {
         if prompt.trim().is_empty() || self.agent_running {
             return;
         }
-        if let Err(err) = self.org_pack.check_provider(&self.config.provider) {
+        if let Err(err) = self.check_effective_provider(&self.config.provider) {
             self.composer_log.push(ComposerEntry::Error(err.to_string()));
             return;
         }
@@ -1976,17 +2083,6 @@ impl eframe::App for GoDeepApp {
 
                     match self.sidebar_tab {
                     SidebarTab::Files => {
-                        let all_indexed_files: Vec<String> = self
-                            .index
-                            .as_ref()
-                            .map(|idx| {
-                                idx.list_files()
-                                    .into_iter()
-                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
                         // Clean VS Code-style Explorer action toolbar
                         ui.horizontal(|ui| {
                             let ws_title = self
@@ -2032,13 +2128,15 @@ impl eframe::App for GoDeepApp {
                                         if let Some(dir) = self.selected_dir.clone() {
                                             self.expanded_dirs.insert(dir.clone());
                                             let prefix = format!("{dir}/");
-                                            for d in collect_all_dir_keys(&all_indexed_files) {
+                                            for d in collect_all_dir_keys(&self.cached_indexed_files)
+                                            {
                                                 if d.starts_with(&prefix) {
                                                     self.expanded_dirs.insert(d);
                                                 }
                                             }
                                         } else {
-                                            for d in collect_all_dir_keys(&all_indexed_files) {
+                                            for d in collect_all_dir_keys(&self.cached_indexed_files)
+                                            {
                                                 self.expanded_dirs.insert(d);
                                             }
                                         }
@@ -2189,21 +2287,6 @@ impl eframe::App for GoDeepApp {
                         ui.add_space(4.0);
 
                         let filter = self.file_filter.trim().to_ascii_lowercase();
-                        let files: Vec<String> = self
-                            .index
-                            .as_ref()
-                            .map(|idx| {
-                                idx.list_files()
-                                    .into_iter()
-                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                    .filter(|p| {
-                                        filter.is_empty()
-                                            || p.to_ascii_lowercase().contains(&filter)
-                                    })
-                                    .take(400)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
 
                         let active_path = self
                             .active_tab
@@ -2228,7 +2311,12 @@ impl eframe::App for GoDeepApp {
                             .max_height((ui.available_height() - reserve_h).max(140.0))
                             .show(ui, |ui| {
                                 if !filter.is_empty() {
-                                    for path in &files {
+                                    for path in self
+                                        .cached_indexed_files
+                                        .iter()
+                                        .filter(|p| p.to_ascii_lowercase().contains(&filter))
+                                        .take(400)
+                                    {
                                         let selected =
                                             active_path.as_deref() == Some(path.as_str());
                                         let resp = ui.selectable_label(
@@ -2262,10 +2350,9 @@ impl eframe::App for GoDeepApp {
                                         });
                                     }
                                 } else {
-                                    let tree = build_file_tree(&files);
                                     render_file_tree(
                                         ui,
-                                        &tree,
+                                        &self.cached_file_tree,
                                         "",
                                         0,
                                         active_path.as_deref(),
@@ -3082,10 +3169,15 @@ impl eframe::App for GoDeepApp {
                 // Clean Provider & Model controls (auto-detects local Ollama & pasted API keys)
                 let mut should_fetch_models = false;
                 let provider_policy_err = self
-                    .org_pack
-                    .check_provider(&self.config.provider)
+                    .check_effective_provider(&self.config.provider)
                     .err()
                     .map(|e| e.to_string());
+                let org_policy_source_tip = self
+                    .org_pack
+                    .policy_source
+                    .as_ref()
+                    .map(|p| format!("Restricted by {}", p.display()))
+                    .unwrap_or_else(|| "Restricted by active organization policy".to_string());
                 let is_cloud_byok = matches!(
                     self.config.provider.as_str(),
                     "openai" | "anthropic" | "gemini"
@@ -3099,21 +3191,21 @@ impl eframe::App for GoDeepApp {
                         .show_ui(ui, |ui| {
                             for p in ["ollama", "gemini", "openai", "anthropic", "openai_compatible"]
                             {
-                                let allowed = self.org_pack.check_provider(p).is_ok();
+                                let allowed = self.check_effective_provider(p).is_ok();
                                 let label = if allowed {
                                     p.to_string()
                                 } else {
                                     format!("{p} (blocked by org)")
                                 };
                                 ui.add_enabled_ui(allowed, |ui| {
-                                    if ui
+                                    let resp = ui
                                         .selectable_value(
                                             &mut self.config.provider,
                                             p.to_string(),
                                             label,
                                         )
-                                        .changed()
-                                    {
+                                        .on_disabled_hover_text(&org_policy_source_tip);
+                                    if resp.changed() {
                                         self.available_models.clear();
                                         self.models_status.clear();
                                         self.last_fetched_key.clear();
@@ -3251,7 +3343,7 @@ impl eframe::App for GoDeepApp {
                     if key_resp.changed() && trimmed_key.len() >= 20 {
                         if let Some(detected) = detect_provider_from_api_key(&trimmed_key) {
                             if detected != self.config.provider
-                                && self.org_pack.check_provider(detected).is_ok()
+                                && self.check_effective_provider(detected).is_ok()
                             {
                                 self.config.provider = detected.to_string();
                                 self.available_models.clear();
@@ -5793,6 +5885,39 @@ fn display_language_for_path(path: &str) -> &'static str {
     }
 }
 
+fn hash_str(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Evaluate organization provider policy only when Enterprise mode is enabled.
+/// In default open-source mode (`enterprise_enabled == false`), org policies stay dormant.
+fn check_provider_policy(
+    org_pack: &OrgPackState,
+    enterprise_enabled: bool,
+    provider: &str,
+) -> Result<(), OrgPackError> {
+    if !enterprise_enabled {
+        return Ok(());
+    }
+    org_pack.check_provider(provider)
+}
+
+fn build_cached_explorer_data(index: Option<&WorkspaceIndex>) -> (Vec<String>, FileTreeNode) {
+    let files: Vec<String> = index
+        .map(|idx| {
+            idx.list_files()
+                .into_iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let visible = &files[..files.len().min(400)];
+    let tree = build_file_tree(visible);
+    (files, tree)
+}
+
 fn render_code_editor_pane(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
@@ -5805,16 +5930,32 @@ fn render_code_editor_pane(
         .unwrap_or_default()
         .to_string();
     let is_dark = pal.is_dark;
-    let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+    let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
+
+    let content_hash = hash_str(&tab.content);
+    let (line_count, gutter_text) = tab.gutter_cache.ensure(&tab.content, content_hash);
+    let gutter_width = ((line_count.to_string().len().max(2) as f32) * 8.0) + 12.0;
+
+    let content = &mut tab.content;
+    let layout_cache = &mut tab.layout_cache;
+    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+        let text_hash = hash_str(text);
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        if let Some(galley) = layout_cache.get(text.len(), text_hash, is_dark, ppp_bits) {
+            return galley;
+        }
         let mut job = crate::syntax::highlight_to_layout_job_themed(text, &ext, is_dark);
         job.wrap.max_width = f32::INFINITY;
-        ui.fonts(|f| f.layout_job(job))
+        let galley = ui.fonts(|f| f.layout_job(job));
+        layout_cache.store(
+            text.len(),
+            text_hash,
+            is_dark,
+            ppp_bits,
+            Arc::clone(&galley),
+        );
+        galley
     };
-
-    let min_rows = ((ui.available_height() / 18.0) as usize).max(20);
-    let line_count = tab.content.lines().count().max(1) + usize::from(tab.content.ends_with('\n'));
-    let gutter_text = format_line_numbers(line_count);
-    let gutter_width = ((line_count.to_string().len().max(2) as f32) * 8.0) + 12.0;
 
     egui::ScrollArea::both().id_salt(scroll_id).show(ui, |ui| {
         ui.horizontal_top(|ui| {
@@ -5823,7 +5964,7 @@ fn render_code_editor_pane(
                 ui.add_sized(
                     [gutter_width, 0.0],
                     egui::Label::new(
-                        RichText::new(&gutter_text)
+                        RichText::new(gutter_text)
                             .monospace()
                             .size(13.0)
                             .color(pal.muted),
@@ -5832,7 +5973,7 @@ fn render_code_editor_pane(
                 );
             });
             ui.add(
-                egui::TextEdit::multiline(&mut tab.content)
+                egui::TextEdit::multiline(content)
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(min_rows)
@@ -6126,14 +6267,60 @@ mod tests {
 
     #[test]
     fn editor_tab_tracks_dirty_state() {
-        let mut tab = EditorTab {
-            path: "src/main.rs".into(),
-            content: "fn main() {}".into(),
-            saved_content: "fn main() {}".into(),
-        };
+        let mut tab = EditorTab::new("src/main.rs".into(), "fn main() {}".into());
         assert!(!tab.is_dirty());
         tab.content.push_str("\n// edit");
         assert!(tab.is_dirty());
+    }
+
+    #[test]
+    fn org_policy_is_dormant_when_enterprise_disabled() {
+        let org_pack = OrgPackState {
+            policy: Some(godeep_org_pack::OrgPolicyBundle {
+                org_id: "acme-eng".into(),
+                org_name: "Acme Engineering".into(),
+                allowed_providers: vec!["ollama".into(), "gemini".into()],
+                allow_telemetry: false,
+                require_license: false,
+                oidc_issuer: None,
+                oidc_client_id: None,
+                allowed_email_domains: vec![],
+            }),
+            policy_source: Some(PathBuf::from("org-pack.toml")),
+            license: None,
+        };
+
+        // Open-source default (Enterprise hidden): no provider is silently blocked.
+        assert!(check_provider_policy(&org_pack, false, "openai").is_ok());
+        assert!(check_provider_policy(&org_pack, false, "anthropic").is_ok());
+        assert!(check_provider_policy(&org_pack, false, "openai_compatible").is_ok());
+
+        // Enterprise explicitly enabled: org policy is enforced.
+        assert!(check_provider_policy(&org_pack, true, "ollama").is_ok());
+        assert!(check_provider_policy(&org_pack, true, "gemini").is_ok());
+        assert!(check_provider_policy(&org_pack, true, "openai").is_err());
+        assert!(check_provider_policy(&org_pack, true, "anthropic").is_err());
+        assert!(check_provider_policy(&org_pack, true, "openai_compatible").is_err());
+    }
+
+    #[test]
+    fn gutter_cache_reuses_and_invalidates_on_edit() {
+        let mut cache = EditorGutterCache::default();
+        let initial = "fn main() {}\n";
+        let (lines1, text1) = cache.ensure(initial, hash_str(initial));
+        assert_eq!(lines1, 2);
+        assert_eq!(text1, " 1\n 2");
+
+        // Same content reuses cached gutter cleanly
+        let (lines2, text2) = cache.ensure(initial, hash_str(initial));
+        assert_eq!(lines2, 2);
+        assert_eq!(text2, " 1\n 2");
+
+        // Edited content invalidates and recomputes
+        let edited = "fn main() {\n    println!(\"hi\");\n}\n";
+        let (lines3, text3) = cache.ensure(edited, hash_str(edited));
+        assert_eq!(lines3, 4);
+        assert_eq!(text3, " 1\n 2\n 3\n 4");
     }
 
     #[test]
